@@ -1092,7 +1092,7 @@ async fn start_account_test_proxy(
     config: &TempDir,
     base_url: &str,
     threshold: Option<&str>,
-) -> (ProxyProcess, u64) {
+) -> (ProxyProcess, reqwest::Url) {
     use std::process::Stdio;
     use std::time::Duration;
     let mut command = std::process::Command::new(accounts_test_executable());
@@ -1123,6 +1123,7 @@ async fn start_account_test_proxy(
                 .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
                 .find(|row| row["msg"] == "server listening")
                 .and_then(|row| row["fields"]["port"].as_u64())
+                .and_then(|port| u16::try_from(port).ok())
             {
                 break port;
             }
@@ -1131,7 +1132,9 @@ async fn start_account_test_proxy(
     })
     .await
     .expect("test proxy should finish its synthetic startup probes");
-    (proxy, port)
+    let mut messages_url = reqwest::Url::parse("http://127.0.0.1/v1/messages").unwrap();
+    messages_url.set_port(Some(port)).unwrap();
+    (proxy, messages_url)
 }
 
 async fn update_against_mock(
@@ -1231,7 +1234,7 @@ async fn update_releases_cached_blocks_in_a_running_proxy_without_restart() {
         }
         requests
     });
-    let (_proxy, port) = start_account_test_proxy(&config, &base_url, Some("98")).await;
+    let (_proxy, messages_url) = start_account_test_proxy(&config, &base_url, Some("98")).await;
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
@@ -1239,7 +1242,7 @@ async fn update_releases_cached_blocks_in_a_running_proxy_without_restart() {
         .unwrap();
     let request = || {
         client
-            .post(format!("http://127.0.0.1:{port}/v1/messages"))
+            .post(messages_url.clone())
             .bearer_auth("test-original-token")
             .json(
                 &serde_json::json!({"model":"claude-fable-5-2","max_tokens":16,
@@ -1347,7 +1350,7 @@ async fn running_proxy_selects_by_priority_and_remaining_after_a_live_edit() {
         }
         attempts
     });
-    let (_proxy, port) = start_account_test_proxy(&config, &base_url, Some("98")).await;
+    let (_proxy, messages_url) = start_account_test_proxy(&config, &base_url, Some("98")).await;
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
@@ -1361,7 +1364,7 @@ async fn running_proxy_selects_by_priority_and_remaining_after_a_live_edit() {
                 .success();
         }
         let response = client
-            .post(format!("http://127.0.0.1:{port}/v1/messages"))
+            .post(messages_url.clone())
             .json(
                 &serde_json::json!({"model":"claude-fable-5-2", "max_tokens":16,
                 "messages":[{"role":"user","content":message}]}),
@@ -1423,14 +1426,14 @@ async fn running_proxy_reloads_changed_switch_threshold_before_selection() {
         }
         messages
     });
-    let (_proxy, port) = start_account_test_proxy(&config, &base_url, None).await;
+    let (_proxy, messages_url) = start_account_test_proxy(&config, &base_url, None).await;
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
     let request = || {
-        client.post(format!("http://127.0.0.1:{port}/v1/messages"))
+        client.post(messages_url.clone())
         .json(&serde_json::json!({"model":"claude-fable-5-2","max_tokens":16,"messages":[{"role":"user","content":"test"}]}))
     };
     request().send().await.unwrap().bytes().await.unwrap();
