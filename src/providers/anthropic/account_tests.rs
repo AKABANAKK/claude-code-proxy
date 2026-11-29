@@ -62,6 +62,7 @@ async fn relay_request(provider: &AnthropicProvider) -> Response {
 fn registered_pool() -> AccountPool {
     AccountPool::new(
         vec![PoolAccount {
+            priority: Default::default(),
             name: REGISTERED_ACCOUNT_NAME.to_string(),
             token: REGISTERED_TOKEN.to_string(),
         }],
@@ -74,10 +75,12 @@ fn two_account_pool() -> AccountPool {
     AccountPool::new(
         vec![
             PoolAccount {
+                priority: Default::default(),
                 name: FIRST_ACCOUNT_NAME.to_string(),
                 token: FIRST_TOKEN.to_string(),
             },
             PoolAccount {
+                priority: Default::default(),
                 name: SECOND_ACCOUNT_NAME.to_string(),
                 token: SECOND_TOKEN.to_string(),
             },
@@ -263,6 +266,7 @@ async fn startup_probes_and_subsequent_relay_use_separate_connections() {
     let pool = AccountPool::new(
         (1..=6)
             .map(|index| PoolAccount {
+                priority: Default::default(),
                 name: format!("test-{index}"),
                 token: format!("test-token-{index}"),
             })
@@ -726,6 +730,7 @@ async fn invalid_token_is_reported_without_exposing_it() {
     let token = "secret\ninvalid";
     let pool = AccountPool::new(
         vec![PoolAccount {
+            priority: Default::default(),
             name: "test-invalid".to_string(),
             token: token.to_string(),
         }],
@@ -803,6 +808,7 @@ async fn first_relay_creates_snapshots_for_all_six_loaded_accounts() {
         names
             .iter()
             .map(|name| PoolAccount {
+                priority: Default::default(),
                 name: name.to_string(),
                 token: format!("test-token-{name}"),
             })
@@ -844,6 +850,7 @@ async fn startup_refresh_handles_failures_and_preserves_the_preferred_account() 
         names
             .iter()
             .map(|name| PoolAccount {
+                priority: Default::default(),
                 name: format!("test-{name}"),
                 token: format!("test-token-{name}"),
             })

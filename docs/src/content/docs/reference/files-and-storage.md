@@ -41,8 +41,11 @@ OpenCode Go is the exception: it reads its API key from
 
 Registered Claude accounts use `<configuration-root>/anthropic/accounts.json`
 on every platform, with mode `0600` on Unix. The file stores account names,
-tokens, and registration timestamps. The proxy loads it at startup and does not
-read Claude Code's Keychain credentials. Account selection, temporary blocks,
+tokens, registration timestamps, and per-account integer priorities (0–100).
+Older registrations without `priority` use 0. The proxy loads registrations at
+startup and picks up priority edits before the next Claude request. Tokens
+come from this file independently of Claude Code's Keychain credentials.
+Account selection, temporary blocks,
 and invalidation state are kept in memory and reset when the proxy restarts.
 
 The proxy owns these credentials independently of native Codex, Grok, and Cursor Agent stores.

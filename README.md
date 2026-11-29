@@ -136,7 +136,8 @@ the resulting token under a unique name:
 
 ```sh
 claude-code-proxy anthropic accounts add personal
-claude-code-proxy anthropic accounts add work
+claude-code-proxy anthropic accounts add work --priority 80
+claude-code-proxy anthropic accounts set-priority work 100
 claude-code-proxy anthropic accounts list
 ```
 
@@ -145,11 +146,17 @@ in normally, with `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_API_KEY` unset. Restart
 the proxy after adding or removing accounts. Once accounts are registered, the
 proxy replaces the forwarded `Authorization` header with the selected token.
 
-The proxy stays on one account until the weekly (`7d`) or Fable weekly
-(`7d_oi`) window reaches **98%** usage, then advances in registration order,
-wrapping to the first account. A recovered account does not interrupt the current
-one. Set `CCP_ANTHROPIC_SWITCH_THRESHOLD=0.95` (or `95`) to switch at 95%, or
-`CCP_ANTHROPIC_ACTIVE_ACCOUNT=work` to choose the account used at startup.
+For each Claude request, the proxy chooses the available account with the
+highest priority (0–100, default 0). Among accounts with equal priority, it
+chooses the one with the most remaining allowance. This is the smaller remaining
+percentage of the weekly (`7d`) and Fable weekly (`7d_oi`) windows with current
+observations. If only one window is known, the proxy uses it. Unknown allowance
+ranks last within a priority. Ties keep the current account, then follow
+registration order with wraparound. `CCP_ANTHROPIC_ACTIVE_ACCOUNT=work` breaks
+a tie at startup. Priority edits apply to the next Claude request.
+
+An account reaching **98%** usage in either weekly window waits for recovery.
+Set `CCP_ANTHROPIC_SWITCH_THRESHOLD=0.95` (or `95`) to switch at 95%.
 
 On HTTP 429, the proxy temporarily blocks the account and retries the same
 request with another account, trying each account at most once. If no further

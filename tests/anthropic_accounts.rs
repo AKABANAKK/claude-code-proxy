@@ -18,6 +18,7 @@ fn help_exposes_account_commands() {
         .assert()
         .success()
         .stdout(contains("add"))
+        .stdout(contains("set-priority"))
         .stdout(contains("list"))
         .stdout(contains("update"))
         .stdout(contains("remove"));
@@ -27,8 +28,11 @@ fn help_exposes_account_commands() {
         .assert()
         .success()
         .stdout(contains("[COLUMN:asc|desc]"))
+        .stdout(contains("defaults to priority:desc"))
         .stdout(contains("registration order"))
-        .stdout(contains("name, status, available_at, 7d, 7d_oi, added_at"));
+        .stdout(contains(
+            "name, status, priority, available_at, 7d, 7d_oi, added_at",
+        ));
 }
 
 #[test]
@@ -63,7 +67,10 @@ fn anthropic_accounts_command(
     config_dir: &TempDir,
     args: &[&str],
 ) -> Result<Command, Box<dyn std::error::Error>> {
-    let mut cmd = Command::cargo_bin("claude-code-proxy")?;
+    let mut cmd = match std::env::var_os("CCP_ACCOUNTS_TEST_BIN") {
+        Some(path) => Command::new(path),
+        None => Command::cargo_bin("claude-code-proxy")?,
+    };
     cmd.args(["anthropic", "accounts"]);
     cmd.args(args);
     cmd.env("CCP_CONFIG_DIR", config_dir.path());
@@ -175,10 +182,99 @@ fn list_rejects_an_unsupported_sort_order() {
             .code(2)
             .stderr(contains("invalid value"))
             .stderr(contains("<column>:asc or <column>:desc"))
-            .stderr(contains("name, status, available_at, 7d, 7d_oi, added_at"));
+            .stderr(contains(
+                "name, status, priority, available_at, 7d, 7d_oi, added_at",
+            ));
     }
     assert!(!config.path().join("anthropic/accounts.json").exists());
     assert!(!list_usage_directory(&config).exists());
+}
+
+#[test]
+fn account_priorities_support_legacy_files_and_stable_numeric_sorting() {
+    let config = TempDir::new().unwrap();
+    register_list_fixture(&config, &["legacy", "peer"]);
+    assert_eq!(
+        listed_cell(&list_output(&config), "legacy", "priority"),
+        "0"
+    );
+    anthropic_accounts_command(&config, &["add", "primary", "--priority", "100"])
+        .unwrap()
+        .write_stdin("test-token-primary\n")
+        .assert()
+        .success();
+    anthropic_accounts_command(&config, &["add", "reserve"])
+        .unwrap()
+        .write_stdin("test-token-reserve\n")
+        .assert()
+        .success();
+    let registry = config.path().join("anthropic/accounts.json");
+    let before: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
+    // Independent processes must retain both edits to the shared registry.
+    std::thread::scope(|scope| {
+        for name in ["legacy", "peer"] {
+            let config = &config;
+            scope.spawn(move || {
+                anthropic_accounts_command(config, &["set-priority", name, "20"])
+                    .unwrap()
+                    .assert()
+                    .success();
+            });
+        }
+    });
+    let bytes = std::fs::read(&registry).unwrap();
+    let mut expected = before;
+    expected["accounts"][0]["priority"] = 20.into();
+    expected["accounts"][1]["priority"] = 20.into();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        expected
+    );
+    for (args, order) in [
+        (vec!["list"], ["primary", "legacy", "peer", "reserve"]),
+        (
+            vec!["list", "priority:desc"],
+            ["primary", "legacy", "peer", "reserve"],
+        ),
+        (
+            vec!["list", "priority:asc"],
+            ["reserve", "legacy", "peer", "primary"],
+        ),
+    ] {
+        let result = anthropic_accounts_command(&config, &args)
+            .unwrap()
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        assert_eq!(listed_account_names(&stdout), order);
+        for (name, priority) in [
+            ("primary", "100"),
+            ("legacy", "20"),
+            ("peer", "20"),
+            ("reserve", "0"),
+        ] {
+            assert_eq!(listed_cell(&stdout, name, "priority"), priority);
+        }
+    }
+    for value in ["-1", "101", "256", "1.5"] {
+        for args in [
+            vec!["set-priority", "legacy", value],
+            vec!["add", "bad", "--priority", value],
+        ] {
+            anthropic_accounts_command(&config, &args)
+                .unwrap()
+                .assert()
+                .code(2);
+        }
+    }
+    anthropic_accounts_command(&config, &["set-priority", "missing", "10"])
+        .unwrap()
+        .assert()
+        .code(2)
+        .stderr(contains("not registered"));
+    assert_eq!(std::fs::read(registry).unwrap(), bytes);
 }
 
 #[test]
@@ -235,7 +331,15 @@ fn list_sorts_accounts_in_both_directions() {
             .unwrap()
             .split_whitespace()
             .collect::<Vec<_>>(),
-        ["name", "status", "available_at", "7d", "7d_oi", "added_at"]
+        [
+            "name",
+            "status",
+            "priority",
+            "available_at",
+            "7d",
+            "7d_oi",
+            "added_at"
+        ]
     );
     for (sort, expected) in [
         (
@@ -984,13 +1088,8 @@ fn accounts_test_executable() -> std::ffi::OsString {
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_claude-code-proxy").into())
 }
 
-async fn start_account_test_proxy(
-    config: &TempDir,
-    base_url: &str,
-    threshold: Option<&str>,
-) -> (ProxyProcess, u64) {
+fn spawn_test_proxy(config: &TempDir, base_url: &str, threshold: Option<&str>) -> ProxyProcess {
     use std::process::Stdio;
-    use std::time::Duration;
     let mut command = std::process::Command::new(accounts_test_executable());
     command
         .args(["serve", "--no-monitor", "--port", "0"])
@@ -1009,7 +1108,11 @@ async fn start_account_test_proxy(
     if let Some(threshold) = threshold {
         command.env("CCP_ANTHROPIC_SWITCH_THRESHOLD", threshold);
     }
-    let proxy = ProxyProcess(command.spawn().unwrap());
+    ProxyProcess(command.spawn().unwrap())
+}
+
+async fn wait_for_messages_url(config: &TempDir) -> reqwest::Url {
+    use std::time::Duration;
     let port = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let log = std::fs::read_to_string(config.path().join("claude-code-proxy/proxy.log"))
@@ -1019,6 +1122,7 @@ async fn start_account_test_proxy(
                 .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
                 .find(|row| row["msg"] == "server listening")
                 .and_then(|row| row["fields"]["port"].as_u64())
+                .and_then(|port| u16::try_from(port).ok())
             {
                 break port;
             }
@@ -1027,7 +1131,9 @@ async fn start_account_test_proxy(
     })
     .await
     .expect("test proxy should finish its synthetic startup probes");
-    (proxy, port)
+    let mut messages_url = reqwest::Url::parse("http://127.0.0.1/v1/messages").unwrap();
+    messages_url.set_port(Some(port)).unwrap();
+    messages_url
 }
 
 async fn update_against_mock(
@@ -1127,7 +1233,8 @@ async fn update_releases_cached_blocks_in_a_running_proxy_without_restart() {
         }
         requests
     });
-    let (_proxy, port) = start_account_test_proxy(&config, &base_url, Some("98")).await;
+    let _proxy = spawn_test_proxy(&config, &base_url, Some("98"));
+    let messages_url = wait_for_messages_url(&config).await;
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
@@ -1135,7 +1242,7 @@ async fn update_releases_cached_blocks_in_a_running_proxy_without_restart() {
         .unwrap();
     let request = || {
         client
-            .post(format!("http://127.0.0.1:{port}/v1/messages"))
+            .post(messages_url.clone())
             .bearer_auth("test-original-token")
             .json(
                 &serde_json::json!({"model":"claude-fable-5-2","max_tokens":16,
@@ -1197,6 +1304,94 @@ async fn update_releases_cached_blocks_in_a_running_proxy_without_restart() {
 }
 
 #[tokio::test]
+async fn running_proxy_selects_by_priority_and_remaining_after_a_live_edit() {
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    let config = TempDir::new().unwrap();
+    for (name, priority) in [("first", "100"), ("second", "100"), ("third", "0")] {
+        anthropic_accounts_command(&config, &["add", name, "--priority", priority])
+            .unwrap()
+            .write_stdin(format!("test-token-{name}\n"))
+            .assert()
+            .success();
+    }
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", upstream.local_addr().unwrap());
+    let mock = tokio::spawn(async move {
+        let mut attempts = Vec::new();
+        for _ in 0..7 {
+            let (mut stream, _) = upstream.accept().await.unwrap();
+            let (headers, body) = read_probe_request(&mut stream).await;
+            let name = ["first", "second", "third"]
+                .into_iter()
+                .find(|name| headers.contains(&format!("Bearer test-token-{name}\r\n")))
+                .unwrap();
+            let message = body["messages"][0]["content"].as_str().unwrap();
+            let status = if name == "third" && message == "retry" {
+                "429 Too Many Requests\r\nretry-after: 0"
+            } else {
+                "200 OK"
+            };
+            let usage = match name {
+                "first" => {
+                    "anthropic-ratelimit-unified-7d-utilization: 0.10\r\nanthropic-ratelimit-unified-7d_oi-utilization: 0.80"
+                }
+                "second" => "anthropic-ratelimit-unified-7d-utilization: 0.40",
+                _ => "anthropic-ratelimit-unified-7d-utilization: 0.01",
+            };
+            if body["max_tokens"] != 1 {
+                attempts.push((message.to_owned(), name));
+            }
+            let response = format!(
+                "HTTP/1.1 {status}\r\ncontent-length: 2\r\nconnection: close\r\n{usage}\r\n\r\n{{}}"
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+        attempts
+    });
+    let _proxy = spawn_test_proxy(&config, &base_url, Some("98"));
+    let messages_url = wait_for_messages_url(&config).await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    for message in ["before", "after", "retry"] {
+        if message == "after" {
+            anthropic_accounts_command(&config, &["set-priority", "third", "100"])
+                .unwrap()
+                .assert()
+                .success();
+        }
+        let response = client
+            .post(messages_url.clone())
+            .json(
+                &serde_json::json!({"model":"claude-fable-5-2", "max_tokens":16,
+                "messages":[{"role":"user","content":message}]}),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{message}");
+        response.bytes().await.unwrap();
+    }
+    let attempts = tokio::time::timeout(Duration::from_secs(5), mock)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        attempts,
+        [
+            ("before".into(), "second"),
+            ("after".into(), "third"),
+            ("retry".into(), "third"),
+            ("retry".into(), "second"),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn running_proxy_reloads_changed_switch_threshold_before_selection() {
     use std::time::Duration;
     use tokio::io::AsyncWriteExt;
@@ -1208,6 +1403,10 @@ async fn running_proxy_reloads_changed_switch_threshold_before_selection() {
     let config = TempDir::new().unwrap();
     register_probe_fixture(&config, &["first", "second"]);
     let config_file = config.path().join("config.json");
+    anthropic_accounts_command(&config, &["set-priority", "first", "100"])
+        .unwrap()
+        .assert()
+        .success();
     std::fs::write(&config_file, r#"{"anthropic":{"switchThreshold":0.98}}"#).unwrap();
     let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", upstream.local_addr().unwrap());
@@ -1228,14 +1427,15 @@ async fn running_proxy_reloads_changed_switch_threshold_before_selection() {
         }
         messages
     });
-    let (_proxy, port) = start_account_test_proxy(&config, &base_url, None).await;
+    let _proxy = spawn_test_proxy(&config, &base_url, None);
+    let messages_url = wait_for_messages_url(&config).await;
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
     let request = || {
-        client.post(format!("http://127.0.0.1:{port}/v1/messages"))
+        client.post(messages_url.clone())
         .json(&serde_json::json!({"model":"claude-fable-5-2","max_tokens":16,"messages":[{"role":"user","content":"test"}]}))
     };
     request().send().await.unwrap().bytes().await.unwrap();
@@ -1253,8 +1453,8 @@ async fn running_proxy_reloads_changed_switch_threshold_before_selection() {
         "the lowered threshold must apply before selecting the next account"
     );
     assert!(
-        messages[2].contains("Bearer test-token-second\r\n"),
-        "a recovered account must not interrupt a usable active account"
+        messages[2].contains("Bearer test-token-first\r\n"),
+        "the recovered higher-priority account must serve the next request"
     );
 }
 
@@ -1263,6 +1463,10 @@ async fn update_refreshes_all_accounts_and_preserves_selection() {
     let config = TempDir::new().unwrap();
     let names = ["first", "second", "third", "fourth", "fifth", "sixth"];
     register_probe_fixture(&config, &names);
+    anthropic_accounts_command(&config, &["set-priority", "third", "50"])
+        .unwrap()
+        .assert()
+        .success();
     for name in names {
         write_list_usage(
             &config,
@@ -1290,9 +1494,20 @@ async fn update_refreshes_all_accounts_and_preserves_selection() {
             .unwrap()
             .split_whitespace()
             .collect::<Vec<_>>(),
-        ["name", "status", "available_at", "7d", "7d_oi", "added_at"]
+        [
+            "name",
+            "status",
+            "priority",
+            "available_at",
+            "7d",
+            "7d_oi",
+            "added_at"
+        ]
     );
-    assert_eq!(listed_account_names(&stdout), names);
+    assert_eq!(
+        listed_account_names(&stdout),
+        ["third", "first", "second", "fourth", "fifth", "sixth"]
+    );
     assert!(listed_account(&stdout, "second").contains("[稼働中]"));
     assert_eq!(
         listed_cell(&stdout, "second", "7d"),
