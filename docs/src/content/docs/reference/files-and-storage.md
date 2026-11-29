@@ -130,6 +130,7 @@ unobserved windows; failed or empty probes do not release known limits.
 | --- | --- |
 | `account` | Registered name. |
 | `active` | Whether this was the last account selected for a normal request when the snapshot was written. Startup probes do not select an account. |
+| `selectionCursor` | Starting account for circular tie-breaking. Before the first request it reflects the server's startup preference. |
 | `asOf` / `asOfUnixSecs` | Snapshot time, as UTC RFC 3339 / Unix seconds. |
 | `lastResponseAt` / `lastResponseStatus` | Last upstream response observed for this account, or `null`. |
 | `lastResponseAtUnixMicros` | Ordering timestamp for response observations, used when importing explicit usage refreshes. |

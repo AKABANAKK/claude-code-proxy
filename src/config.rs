@@ -1,4 +1,5 @@
 mod anthropic;
+pub(crate) use anthropic::configured_anthropic_switch_threshold;
 mod cache;
 pub use anthropic::{
     DEFAULT_ANTHROPIC_SWITCH_THRESHOLD, anthropic_active_account, anthropic_switch_threshold,

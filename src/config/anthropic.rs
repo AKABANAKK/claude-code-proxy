@@ -21,10 +21,14 @@ fn normalize_switch_threshold(value: f64) -> Option<f64> {
 }
 
 pub fn anthropic_switch_threshold() -> f64 {
+    configured_anthropic_switch_threshold().unwrap_or(DEFAULT_ANTHROPIC_SWITCH_THRESHOLD)
+}
+
+pub(crate) fn configured_anthropic_switch_threshold() -> Option<f64> {
     switch_threshold_for_env(&environment(), &config_dir())
 }
 
-fn switch_threshold_for_env(env: &HashMap<String, String>, config_dir: &Path) -> f64 {
+fn switch_threshold_for_env(env: &HashMap<String, String>, config_dir: &Path) -> Option<f64> {
     env.get("CCP_ANTHROPIC_SWITCH_THRESHOLD")
         .and_then(|raw| raw.trim().parse::<f64>().ok())
         .and_then(normalize_switch_threshold)
@@ -34,7 +38,6 @@ fn switch_threshold_for_env(env: &HashMap<String, String>, config_dir: &Path) ->
                 .switch_threshold
                 .and_then(normalize_switch_threshold)
         })
-        .unwrap_or(DEFAULT_ANTHROPIC_SWITCH_THRESHOLD)
 }
 
 pub fn anthropic_active_account() -> Option<String> {
@@ -67,7 +70,10 @@ mod tests {
     fn threshold_uses_env_file_and_default_in_order() {
         let config = tempfile::TempDir::new().unwrap();
         let mut env = HashMap::new();
-        let resolve = |env: &HashMap<String, String>| switch_threshold_for_env(env, config.path());
+        let resolve = |env: &HashMap<String, String>| {
+            switch_threshold_for_env(env, config.path())
+                .unwrap_or(DEFAULT_ANTHROPIC_SWITCH_THRESHOLD)
+        };
         assert_eq!(resolve(&env), 0.98);
 
         std::fs::write(

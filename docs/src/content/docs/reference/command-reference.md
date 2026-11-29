@@ -115,13 +115,21 @@ request. `list` displays an aligned table with the following sortable columns.
 | `7d_oi` | Observed `7d_oi` usage percentage and reset time | Numeric usage percentage |
 | `added_at` | Registration date | Full registration timestamp |
 
-`list` defaults to `priority:desc`, with equal priorities in registration order. Specify
-`list <column>:asc` or `list <column>:desc` to sort by any displayed column.
+`list` defaults to the proxy's selection order using the latest saved usage.
+Available accounts appear first, by priority descending and then by remaining
+allowance ascending. The smaller remaining percentage across current weekly
+windows determines the order. Unknown allowance comes last within a priority.
+For equal ranks, the list follows registration order from the current account
+with wraparound, as the proxy does when moving to the next candidate.
+Temporarily blocked accounts follow in recovery order, with unknown recovery
+times last. Accounts needing reauthentication appear at the bottom.
+
+Specify `list <column>:asc` or `list <column>:desc` to sort by any displayed column.
 For example, `list available_at:asc` shows available accounts first, then blocked
 accounts in estimated recovery order. `list 7d:desc` sorts by weekly usage,
 highest first. Missing sort values remain last in either direction. When sorting
 `available_at`, accounts needing reauthentication follow accounts with unknown
-recovery times. Equal values retain registration order. All accounts remain
+recovery times. In a column sort, equal values retain registration order. All accounts remain
 visible, and sorting never changes registrations or account selection.
 
 The `available_at` column shows `今すぐ`, an estimated recovery time, `不明`,
@@ -140,7 +148,7 @@ an empty `list`, exit with status 0. Empty names or tokens, duplicate names, and
 removing an unknown name exit with status 2.
 
 `update` fetches usage for every registered account, saves the results, and prints
-the updated list in descending priority order. It uses the same one-token model request
+the updated list in account selection order. It uses the same one-token model request
 as the startup checks, with up to three requests in parallel and a ten-second
 timeout per account.
 Successful usage responses confirm absent windows; failed or partial rejected

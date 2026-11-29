@@ -31,6 +31,28 @@ impl From<StoredAnthropicAccount> for PoolAccount {
     }
 }
 
+/// Higher ranks are preferred. Only available accounts use the circular tie-break.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+pub(super) enum AccountRank {
+    Invalid,
+    Blocked(Option<Reverse<u64>>),
+    Available(AccountPriority, Option<Reverse<f64>>),
+}
+
+impl AccountRank {
+    pub(super) fn available(
+        priority: AccountPriority,
+        now: u64,
+        windows: impl Iterator<Item = (f64, Option<u64>)>,
+    ) -> Self {
+        let remaining = windows
+            .filter(|(_, reset)| reset.is_none_or(|at| at > now))
+            .map(|(utilization, _)| (1.0 - utilization).max(0.0))
+            .reduce(f64::min);
+        Self::Available(priority, remaining.map(Reverse))
+    }
+}
+
 #[derive(Debug)]
 struct AccountState {
     account: PoolAccount,
@@ -70,19 +92,6 @@ impl AccountState {
             .is_none_or(|blocked_until| blocked_until <= now_unix_secs)
     }
 
-    fn remaining_fraction(&self, now: u64) -> Option<f64> {
-        self.windows
-            .values()
-            .filter(|observed| {
-                observed
-                    .usage
-                    .reset_at_unix_secs
-                    .is_none_or(|reset| reset > now)
-            })
-            .map(|observed| (1.0 - observed.usage.utilization).max(0.0))
-            .reduce(f64::min)
-    }
-
     fn block_retry_until(&mut self, until: u64) {
         self.retry_until = Some(self.retry_until.map_or(until, |old| old.max(until)));
     }
@@ -101,7 +110,13 @@ impl AccountState {
         }
     }
 
-    fn usage_snapshot(&self, now: u64, threshold: f64, active: bool) -> Value {
+    fn usage_snapshot(
+        &self,
+        now: u64,
+        threshold: f64,
+        active: bool,
+        selection_cursor: bool,
+    ) -> Value {
         let windows: serde_json::Map<String, Value> = WATCHED_WINDOWS
             .into_iter()
             .map(|window| {
@@ -116,6 +131,7 @@ impl AccountState {
         json!({
             "account": self.account.name,
             "active": active,
+            "selectionCursor": selection_cursor,
             "asOf": timestamp(now),
             "asOfUnixSecs": now,
             "lastResponseAt": self.last_response_at.and_then(timestamp),
@@ -438,7 +454,12 @@ impl AccountPool {
         self.accounts.iter().enumerate().map(move |(index, state)| {
             (
                 state.account.name.as_str(),
-                state.usage_snapshot(now, self.threshold, self.last_used == Some(index)),
+                state.usage_snapshot(
+                    now,
+                    self.threshold,
+                    self.last_used == Some(index),
+                    self.active == index,
+                ),
             )
         })
     }
@@ -448,6 +469,7 @@ impl AccountPool {
             now,
             self.threshold,
             self.last_used == Some(selection.index),
+            self.active == selection.index,
         )
     }
 
@@ -551,9 +573,13 @@ impl AccountPool {
             }
             // Prefer smaller known allowances. Unobserved allowances rank last.
             // A strict comparison keeps the first equal candidate in circular order.
-            let rank = (
+            let rank = AccountRank::available(
                 state.account.priority,
-                state.remaining_fraction(now).map(Reverse),
+                now,
+                state
+                    .windows
+                    .values()
+                    .map(|w| (w.usage.utilization, w.usage.reset_at_unix_secs)),
             );
             if best.is_none_or(|(_, best_rank)| rank > best_rank) {
                 best = Some((index, rank));
