@@ -1,5 +1,6 @@
 //! Selection of the Claude account the Anthropic passthrough sends requests with.
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use axum::http::StatusCode;
@@ -192,7 +193,7 @@ impl AccountPool {
         }
     }
 
-    /// Selects by eligibility, descending priority, and descending remaining allowance.
+    /// Selects by eligibility, descending priority, and ascending remaining allowance.
     /// When both ranks tie, keep the current account or advance in registration order.
     pub fn active(&mut self, now_unix_secs: u64) -> Option<PoolAccount> {
         self.active = self.next_account_index(now_unix_secs, &[])?;
@@ -548,9 +549,12 @@ impl AccountPool {
             if !state.is_available(now) || tried_accounts.contains(&state.account.name) {
                 continue;
             }
-            // Option puts a known remaining allowance ahead of an unknown one.
+            // Prefer smaller known allowances. Unobserved allowances rank last.
             // A strict comparison keeps the first equal candidate in circular order.
-            let rank = (state.account.priority, state.remaining_fraction(now));
+            let rank = (
+                state.account.priority,
+                state.remaining_fraction(now).map(Reverse),
+            );
             if best.is_none_or(|(_, best_rank)| rank > best_rank) {
                 best = Some((index, rank));
             }
@@ -889,7 +893,7 @@ mod tests {
     }
 
     #[test]
-    fn selection_ranks_eligible_accounts_by_priority_then_remaining_allowance() {
+    fn selection_prefers_higher_priority_then_lower_remaining_allowance() {
         let accounts = [
             ("primary", 80),
             ("peer", 80),
@@ -908,7 +912,7 @@ mod tests {
             (0, WEEKLY_WINDOW, 0.10),
             (0, FABLE_WEEKLY_WINDOW, 0.80),
             (1, WEEKLY_WINDOW, 0.40),
-            (2, FABLE_WEEKLY_WINDOW, 0.01),
+            (2, FABLE_WEEKLY_WINDOW, 0.94),
         ] {
             pool.observe(
                 &targets[index],
@@ -925,7 +929,7 @@ mod tests {
         );
         assert_eq!(
             pool.select(NOW_UNIX_SECS, &[]).unwrap().account.name,
-            "peer"
+            "primary"
         );
 
         pool.observe(
@@ -936,26 +940,23 @@ mod tests {
         );
         assert_eq!(
             pool.select(NOW_UNIX_SECS, &[]).unwrap().account.name,
-            "primary"
+            "peer"
         );
-        for target in &targets[..2] {
+        for (target, next) in [(&targets[1], "primary"), (&targets[0], "reserve")] {
             pool.observe(
                 target,
                 StatusCode::OK,
                 &usage(FABLE_WEEKLY_WINDOW, 1.0, Some(EARLY_RECOVERY_UNIX_SECS)),
                 NOW_UNIX_SECS,
             );
+            assert_eq!(pool.select(NOW_UNIX_SECS, &[]).unwrap().account.name, next);
         }
-        assert_eq!(
-            pool.select(NOW_UNIX_SECS, &[]).unwrap().account.name,
-            "reserve"
-        );
         assert_eq!(
             pool.select(EARLY_RECOVERY_UNIX_SECS, &[])
                 .unwrap()
                 .account
                 .name,
-            "primary"
+            "peer"
         );
     }
 

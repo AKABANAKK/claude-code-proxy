@@ -1338,7 +1338,7 @@ async fn running_proxy_selects_by_priority_and_remaining_after_a_live_edit() {
                     "anthropic-ratelimit-unified-7d-utilization: 0.10\r\nanthropic-ratelimit-unified-7d_oi-utilization: 0.80"
                 }
                 "second" => "anthropic-ratelimit-unified-7d-utilization: 0.40",
-                _ => "anthropic-ratelimit-unified-7d-utilization: 0.01",
+                _ => "anthropic-ratelimit-unified-7d-utilization: 0.95",
             };
             if body["max_tokens"] != 1 {
                 attempts.push((message.to_owned(), name));
@@ -1383,10 +1383,10 @@ async fn running_proxy_selects_by_priority_and_remaining_after_a_live_edit() {
     assert_eq!(
         attempts,
         [
-            ("before".into(), "second"),
+            ("before".into(), "first"),
             ("after".into(), "third"),
             ("retry".into(), "third"),
-            ("retry".into(), "second"),
+            ("retry".into(), "first"),
         ]
     );
 }
