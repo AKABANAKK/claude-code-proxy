@@ -155,6 +155,9 @@ ranks last within a priority. Ties keep the current account, then follow
 registration order with wraparound. `CCP_ANTHROPIC_ACTIVE_ACCOUNT=work` breaks
 a tie at startup. Priority edits apply to the next Claude request.
 
+`anthropic accounts list` shows accounts in this selection order using saved
+usage. Blocked accounts follow in order of recovery, and invalid accounts appear last.
+
 An account reaching **98%** usage in either weekly window waits for recovery.
 Set `CCP_ANTHROPIC_SWITCH_THRESHOLD=0.95` (or `95`) to switch at 95%.
 

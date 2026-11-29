@@ -6,7 +6,7 @@ use clap::Subcommand;
 use futures_util::{StreamExt, stream};
 use jiff::{Timestamp, tz::TimeZone};
 use serde_json::Value;
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -15,8 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use unicode_width::UnicodeWidthStr;
 
 use super::account_relay::{USAGE_PROBE_CONCURRENCY, probe_account};
-use super::account_usage::UsageFiles;
-use super::pool::{AccountPool, PoolAccount};
+use super::account_usage::{UsageFiles, saved_window_deadline};
+use super::pool::{AccountPool, AccountRank, PoolAccount};
 use super::{accounts, ratelimit};
 use crate::{config, paths};
 
@@ -45,7 +45,7 @@ pub enum AccountsCommand {
     },
     /// List registered accounts, selection status, observed usage, and reset times
     List {
-        /// Optional sort order; defaults to priority:desc
+        /// Optional column sort. Defaults to the proxy's account selection order.
         #[arg(value_name = "COLUMN:asc|desc", long_help = accounts_sort_help())]
         sort: Option<AccountsListSort>,
     },
@@ -92,10 +92,11 @@ impl AccountColumn {
 
 fn accounts_sort_help() -> String {
     format!(
-        "Sort by <column>:asc or <column>:desc; defaults to priority:desc.\n\
+        "Defaults to the proxy's account selection order: available accounts by descending priority, then least remaining allowance.\n\
+         To sort by one column, use <column>:asc or <column>:desc.\n\
          Columns: {}.\n\
          Usage columns sort numerically, dates chronologically, and name/status by text.\n\
-         Unknown values stay last in both directions; ties retain registration order.",
+         For column sorts, unknown values stay last and ties retain registration order.",
         AccountColumn::ALL.map(AccountColumn::name).join(", ")
     )
 }
@@ -131,6 +132,8 @@ impl FromStr for AccountsListSort {
 }
 
 struct AccountListEntry<'a> {
+    registration_index: usize,
+    rank: AccountRank,
     account: &'a accounts::StoredAnthropicAccount,
     snapshot: Option<&'a Value>,
     status: &'static str,
@@ -296,22 +299,41 @@ fn list_accounts(
         })
         .then(|| last_selected_account(&paths::log_file(), &stored.accounts))
         .flatten();
-    let threshold = config::anthropic_switch_threshold();
+    let configured_threshold = config::configured_anthropic_switch_threshold();
+    let mut cursor_index = None;
     let mut entries: Vec<_> = stored
         .accounts
         .iter()
         .zip(&snapshots)
-        .map(|(account, snapshot)| {
+        .enumerate()
+        .map(|(index, (account, snapshot))| {
             let snapshot = snapshot.as_ref();
             let active = snapshot
                 .and_then(|snapshot| snapshot["active"].as_bool())
                 .unwrap_or_else(|| legacy_active.as_deref() == Some(account.name.as_str()));
-            let availability = account_availability(snapshot, active, now, threshold);
-            let status = match availability {
-                AccountAvailability::ResetsAt(_) => "リセット待ち",
-                _ => account_status(snapshot, active, now),
+            if snapshot
+                .and_then(|s| s["selectionCursor"].as_bool())
+                .unwrap_or(active)
+            {
+                cursor_index.get_or_insert(index);
+            }
+            let (availability, rank) = account_list_state(
+                snapshot,
+                account.priority,
+                active,
+                now,
+                configured_threshold,
+            );
+            let status = match rank {
+                AccountRank::Invalid => "認証無効",
+                AccountRank::Blocked(_) => "リセット待ち",
+                AccountRank::Available(..) if active => "稼働中",
+                AccountRank::Available(_, Some(_)) => "残あり",
+                AccountRank::Available(_, None) => "未確認",
             };
             AccountListEntry {
+                registration_index: index,
+                rank,
                 account,
                 snapshot,
                 status,
@@ -319,11 +341,15 @@ fn list_accounts(
             }
         })
         .collect();
-    let sort = sort.unwrap_or(AccountsListSort {
-        column: AccountColumn::Priority,
-        descending: true,
-    });
-    entries.sort_by(|left, right| sort.compare(left, right));
+    if let Some(sort) = sort {
+        entries.sort_by(|left, right| sort.compare(left, right));
+    } else {
+        let start = cursor_index.or_else(|| {
+            let name = config::anthropic_active_account()?;
+            entries.iter().position(|entry| entry.account.name == name)
+        });
+        sort_by_use_order(&mut entries, start.unwrap_or(0));
+    }
     let mut rows = vec![AccountColumn::ALL.map(|column| column.name().to_owned())];
     rows.extend(entries.into_iter().enumerate().map(|(index, entry)| {
         let AccountListEntry {
@@ -331,6 +357,7 @@ fn list_accounts(
             snapshot,
             status,
             availability,
+            ..
         } = entry;
         [
             format!("{}. {}", index + 1, account.name),
@@ -367,6 +394,25 @@ fn list_accounts(
         println!("{}", line.trim_end());
     }
     Ok(())
+}
+
+fn sort_by_use_order(entries: &mut [AccountListEntry<'_>], mut cursor: usize) {
+    // Stable sorting keeps registration order inside each group of equal ranks.
+    entries.sort_by(|left, right| {
+        right
+            .rank
+            .partial_cmp(&left.rank)
+            .unwrap_or(Ordering::Equal)
+    });
+    for tied in entries.chunk_by_mut(|left, right| left.rank == right.rank) {
+        if !matches!(tied[0].rank, AccountRank::Available(..)) {
+            break;
+        }
+        // The relay scans from the last selection when it moves to another candidate.
+        let pivot = tied.partition_point(|entry| entry.registration_index < cursor);
+        tied.rotate_left(pivot);
+        cursor = tied[tied.len() - 1].registration_index;
+    }
 }
 
 async fn update_account_usage(accounts: Vec<accounts::StoredAnthropicAccount>) -> usize {
@@ -429,13 +475,15 @@ async fn update_account_usage(accounts: Vec<accounts::StoredAnthropicAccount>) -
             pool.preserve_unobserved_windows(&selection, previous, now);
         }
         let mut snapshot = pool.usage_snapshot(&selection, now);
-        if let Some(active) = previous
-            .as_ref()
-            .and_then(|snapshot| snapshot["active"].as_bool())
-        {
-            snapshot["active"] = Value::Bool(active);
-        } else {
-            snapshot.as_object_mut().unwrap().remove("active");
+        for field in ["active", "selectionCursor"] {
+            if let Some(value) = previous
+                .as_ref()
+                .and_then(|snapshot| snapshot[field].as_bool())
+            {
+                snapshot[field] = Value::Bool(value);
+            } else {
+                snapshot.as_object_mut().unwrap().remove(field);
+            }
         }
         if let Err(err) = usage.save(name, &snapshot) {
             eprintln!("Cannot save usage for {name}: {err:#}");
@@ -475,59 +523,80 @@ impl AccountAvailability {
     }
 }
 
-fn account_availability(
+fn account_list_state(
     snapshot: Option<&Value>,
+    priority: accounts::AccountPriority,
     active: bool,
     now: u64,
-    threshold: f64,
-) -> AccountAvailability {
+    configured_threshold: Option<f64>,
+) -> (AccountAvailability, AccountRank) {
     let Some(snapshot) = snapshot else {
-        return AccountAvailability::Unknown;
+        return (
+            AccountAvailability::Unknown,
+            AccountRank::Available(priority, None),
+        );
     };
     if snapshot["invalid"].as_bool() == Some(true) {
-        return AccountAvailability::Invalid;
+        return (AccountAvailability::Invalid, AccountRank::Invalid);
     }
-    let threshold = snapshot["switchThreshold"]
+
+    let saved_threshold = snapshot["switchThreshold"]
         .as_f64()
-        .filter(|value| value.is_finite() && *value > 0.0 && *value <= 1.0)
-        .unwrap_or(threshold);
-    let blocked_until = snapshot["blockedUntilUnixSecs"].as_u64();
-    let mut resets_at = None;
-    let mut has_current_usage = false;
-    for window in ratelimit::WATCHED_WINDOWS {
-        let usage = &snapshot["windows"][window];
-        let Some(utilization) = usage["utilization"]
+        .filter(|v| *v > 0.0 && *v <= 1.0);
+    let threshold = configured_threshold
+        .or(saved_threshold)
+        .unwrap_or(config::DEFAULT_ANTHROPIC_SWITCH_THRESHOLD);
+    let same_threshold = saved_threshold.is_none_or(|saved| saved == threshold);
+    // A threshold edit recomputes quota blocks. Keep a known 429 deadline,
+    // including the aggregate used by snapshots predating separate retry deadlines.
+    let legacy_retry =
+        snapshot.get("retryAfterUntilUnixSecs").is_none() && snapshot["lastResponseStatus"] == 429;
+    let saved_block = snapshot["blockedUntilUnixSecs"]
+        .as_u64()
+        .filter(|_| same_threshold || legacy_retry);
+    let mut blocked_until = saved_block.max(snapshot["retryAfterUntilUnixSecs"].as_u64());
+    let windows = ratelimit::WATCHED_WINDOWS.into_iter().filter_map(|window| {
+        let raw = &snapshot["windows"][window];
+        let utilization = raw["utilization"]
             .as_f64()
-            .filter(|value| value.is_finite() && *value >= 0.0)
-        else {
+            .filter(|v| v.is_finite() && *v >= 0.0)?;
+        Some((raw, utilization, raw["resetAtUnixSecs"].as_u64()))
+    });
+    let mut has_quota_reset = false;
+    let mut missing_quota_reset = false;
+    for (raw, utilization, reset) in windows.clone() {
+        if utilization < threshold {
             continue;
+        }
+        let Some(deadline) = saved_window_deadline(raw).or(saved_block) else {
+            return (AccountAvailability::Unknown, AccountRank::Blocked(None));
         };
-        let reset = usage["resetAtUnixSecs"].as_u64();
-        if reset.is_some_and(|reset| reset <= now) {
-            continue;
-        }
-        has_current_usage = true;
-        if utilization >= threshold {
-            let Some(reset) = reset else {
-                return AccountAvailability::Unknown;
-            };
-            resets_at = Some(resets_at.map_or(reset, |previous: u64| previous.max(reset)));
+        blocked_until = blocked_until.max(Some(deadline));
+        if deadline > now {
+            has_quota_reset |= reset.is_some();
+            missing_quota_reset |= reset.is_none();
         }
     }
-    if let Some(reset) = resets_at {
-        return AccountAvailability::ResetsAt(reset.max(blocked_until.unwrap_or(0)));
+    if let Some(until) = blocked_until.filter(|until| *until > now) {
+        // Retry-After and the no-reset fallback rank blocked accounts even
+        // when there is no upstream quota reset time to display.
+        let availability = if has_quota_reset && !missing_quota_reset {
+            AccountAvailability::ResetsAt(until)
+        } else {
+            AccountAvailability::Unknown
+        };
+        return (availability, AccountRank::Blocked(Some(Reverse(until))));
     }
-    // A retry deadline without exhausted-window data does not establish a quota reset.
-    if blocked_until.is_some_and(|until| until > now)
-        || (blocked_until.is_none() && snapshot["eligible"].as_bool() == Some(false))
-    {
-        return AccountAvailability::Unknown;
+    if same_threshold && blocked_until.is_none() && snapshot["eligible"] == false {
+        return (AccountAvailability::Unknown, AccountRank::Blocked(None));
     }
-    if active || has_current_usage {
+    let rank = AccountRank::available(priority, now, windows.map(|(_, used, reset)| (used, reset)));
+    let availability = if active || matches!(rank, AccountRank::Available(_, Some(_))) {
         AccountAvailability::Now
     } else {
         AccountAvailability::Unknown
-    }
+    };
+    (availability, rank)
 }
 
 fn format_account_availability(availability: AccountAvailability, time_zone: &TimeZone) -> String {
@@ -536,38 +605,6 @@ fn format_account_availability(availability: AccountAvailability, time_zone: &Ti
         AccountAvailability::ResetsAt(reset) => format_local_date(Some(reset), time_zone),
         AccountAvailability::Unknown => "不明".into(),
         AccountAvailability::Invalid => "要再認証".into(),
-    }
-}
-
-fn account_status(snapshot: Option<&Value>, active: bool, now: u64) -> &'static str {
-    if let Some(snapshot) = snapshot {
-        if snapshot["invalid"].as_bool() == Some(true) {
-            return "認証無効";
-        }
-        let blocked_until = snapshot["blockedUntilUnixSecs"].as_u64();
-        if blocked_until.is_some_and(|until| until > now)
-            || (blocked_until.is_none() && snapshot["eligible"].as_bool() == Some(false))
-        {
-            return "リセット待ち";
-        }
-    }
-    if active {
-        return "稼働中";
-    }
-    if snapshot.is_some_and(|snapshot| {
-        super::ratelimit::WATCHED_WINDOWS.into_iter().any(|window| {
-            let usage = &snapshot["windows"][window];
-            usage["utilization"]
-                .as_f64()
-                .is_some_and(|value| value.is_finite() && value >= 0.0)
-                && usage["resetAtUnixSecs"]
-                    .as_u64()
-                    .is_none_or(|reset| reset > now)
-        })
-    }) {
-        "残あり"
-    } else {
-        "未確認"
     }
 }
 

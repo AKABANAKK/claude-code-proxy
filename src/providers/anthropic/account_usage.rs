@@ -76,7 +76,7 @@ pub(super) fn window_revision(snapshot: &Value, window: &str) -> u64 {
         .unwrap_or(0)
 }
 
-fn saved_window_deadline(usage: &Value) -> Option<u64> {
+pub(super) fn saved_window_deadline(usage: &Value) -> Option<u64> {
     usage["resetAtUnixSecs"].as_u64().or_else(|| {
         usage["observedAtUnixSecs"]
             .as_u64()

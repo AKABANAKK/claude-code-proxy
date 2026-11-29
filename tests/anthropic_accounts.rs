@@ -28,7 +28,7 @@ fn help_exposes_account_commands() {
         .assert()
         .success()
         .stdout(contains("[COLUMN:asc|desc]"))
-        .stdout(contains("defaults to priority:desc"))
+        .stdout(contains("Defaults to the proxy's account selection order"))
         .stdout(contains("registration order"))
         .stdout(contains(
             "name, status, priority, available_at, 7d, 7d_oi, added_at",
@@ -323,7 +323,8 @@ fn list_sorts_accounts_in_both_directions() {
         }),
     );
     let default_output = list_output(&config);
-    assert_eq!(listed_account_names(&default_output), names);
+    let use_order = ["alpha", "tie", "unknown", "charlie", "bravo", "invalid"];
+    assert_eq!(listed_account_names(&default_output), use_order);
     assert_eq!(
         default_output
             .lines()
@@ -402,7 +403,7 @@ fn list_sorts_accounts_in_both_directions() {
         assert!(!output.contains("private-test-token"));
     }
     assert_eq!(std::fs::read(registry).unwrap(), registrations);
-    assert_eq!(listed_account_names(&list_output(&config)), names);
+    assert_eq!(listed_account_names(&list_output(&config)), use_order);
 }
 
 #[test]
@@ -625,7 +626,7 @@ fn list_ignores_old_five_hour_blocks_and_keeps_weekly_and_retry_deadlines() {
 }
 
 #[test]
-fn list_preserves_registration_order_unless_available_at_sort_is_requested() {
+fn list_defaults_to_use_order_and_supports_explicit_available_at_sort() {
     let config = TempDir::new().unwrap();
     let registration_order = [
         "weekly",
@@ -732,7 +733,21 @@ fn list_preserves_registration_order_unless_available_at_sort_is_requested() {
         write_list_usage(&config, name, snapshot);
     }
     let default_output = list_output(&config);
-    assert_eq!(listed_account_names(&default_output), registration_order);
+    let use_order = [
+        "expired",
+        "ready",
+        "unknown",
+        "early",
+        "retry",
+        "later",
+        "same",
+        "custom",
+        "multi",
+        "weekly",
+        "missing_reset",
+        "invalid",
+    ];
+    assert_eq!(listed_account_names(&default_output), use_order);
     assert_eq!(default_output.lines().count(), registration_order.len() + 1);
     let output = anthropic_accounts_command(&config, &["list", "available_at:asc"])
         .unwrap()
@@ -776,10 +791,52 @@ fn list_preserves_registration_order_unless_available_at_sort_is_requested() {
     assert_eq!(listed_cell(&stdout, "invalid", "available_at"), "要再認証");
     assert_eq!(stdout.lines().count(), registration_order.len() + 1);
     assert_eq!(std::fs::read(registry).unwrap(), registrations);
-    assert_eq!(
-        listed_account_names(&list_output(&config)),
-        registration_order
+    assert_eq!(listed_account_names(&list_output(&config)), use_order);
+}
+
+#[test]
+fn default_list_follows_circular_ties_and_the_earliest_blocked_fallback() {
+    let config = TempDir::new().unwrap();
+    let names = ["first", "second", "third", "fourth"];
+    register_list_fixture(&config, &names);
+    let order = || {
+        let out = anthropic_accounts_command(&config, &["list"])
+            .unwrap()
+            .env("CCP_ANTHROPIC_ACTIVE_ACCOUNT", "third")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        listed_account_names(&stdout)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(order(), ["third", "fourth", "first", "second"]);
+    write_list_usage(
+        &config,
+        "second",
+        serde_json::json!({"account":"second","active":true}),
     );
+    assert_eq!(order(), ["second", "third", "fourth", "first"]);
+
+    let early = 4102444800_u64;
+    for (name, until) in [("first", early + 60), ("second", early), ("third", early)] {
+        write_list_usage(
+            &config,
+            name,
+            serde_json::json!({
+                "account":name, "active":name=="third", "retryAfterUntilUnixSecs":until,
+                "windows":{"7d":{"utilization":0.1}}
+            }),
+        );
+    }
+    write_list_usage(
+        &config,
+        "fourth",
+        serde_json::json!({"account":"fourth","invalid":true}),
+    );
+    assert_eq!(order(), ["second", "third", "first", "fourth"]);
 }
 
 #[test]
@@ -1309,7 +1366,7 @@ async fn running_proxy_selects_by_priority_and_remaining_after_a_live_edit() {
     use tokio::io::AsyncWriteExt;
 
     let config = TempDir::new().unwrap();
-    for (name, priority) in [("first", "100"), ("second", "100"), ("third", "0")] {
+    for (name, priority) in [("second", "100"), ("third", "0"), ("first", "100")] {
         anthropic_accounts_command(&config, &["add", name, "--priority", priority])
             .unwrap()
             .write_stdin(format!("test-token-{name}\n"))
@@ -1364,6 +1421,16 @@ async fn running_proxy_selects_by_priority_and_remaining_after_a_live_edit() {
                 .assert()
                 .success();
         }
+        let expected = if message == "before" {
+            ["first", "second", "third"]
+        } else {
+            ["third", "first", "second"]
+        };
+        assert_eq!(
+            listed_account_names(&list_output(&config)),
+            expected,
+            "{message}"
+        );
         let response = client
             .post(messages_url.clone())
             .json(
@@ -1440,8 +1507,16 @@ async fn running_proxy_reloads_changed_switch_threshold_before_selection() {
     };
     request().send().await.unwrap().bytes().await.unwrap();
     std::fs::write(&config_file, r#"{"anthropic":{"switchThreshold":0.80}}"#).unwrap();
+    assert_eq!(
+        listed_account_names(&list_output(&config)),
+        ["second", "first"]
+    );
     request().send().await.unwrap().bytes().await.unwrap();
     std::fs::write(&config_file, r#"{"anthropic":{"switchThreshold":0.98}}"#).unwrap();
+    assert_eq!(
+        listed_account_names(&list_output(&config)),
+        ["first", "second"]
+    );
     request().send().await.unwrap().bytes().await.unwrap();
     let messages = tokio::time::timeout(Duration::from_secs(5), mock)
         .await
@@ -1472,7 +1547,7 @@ async fn update_refreshes_all_accounts_and_preserves_selection() {
             &config,
             name,
             serde_json::json!({
-                "account": name, "active": name == "second", "invalid": true,
+                "account": name, "active": name == "second", "selectionCursor": name == "second", "invalid": true,
                 "windows": {"5h": {"utilization": 0.8, "resetAtUnixSecs": 1}}
             }),
         );
@@ -1506,7 +1581,7 @@ async fn update_refreshes_all_accounts_and_preserves_selection() {
     );
     assert_eq!(
         listed_account_names(&stdout),
-        ["third", "first", "second", "fourth", "fifth", "sixth"]
+        ["third", "fourth", "fifth", "sixth", "first", "second"]
     );
     assert!(listed_account(&stdout, "second").contains("[稼働中]"));
     assert_eq!(
@@ -1521,6 +1596,7 @@ async fn update_refreshes_all_accounts_and_preserves_selection() {
         .unwrap();
         assert_eq!(snapshot["lastResponseStatus"], 200);
         assert_eq!(snapshot["active"], name == "second");
+        assert_eq!(snapshot["selectionCursor"], name == "second");
         assert_eq!(snapshot["eligible"], true);
         assert_eq!(snapshot["invalid"], false);
         assert!(snapshot["windows"].get("5h").is_none());
@@ -1605,7 +1681,17 @@ async fn update_keeps_previous_usage_on_failures_and_replaces_windows_on_success
     assert_eq!(output.status.code(), Some(1));
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert_eq!(stdout.lines().count(), names.len() + 1);
-    assert_eq!(listed_account_names(&stdout), names);
+    assert_eq!(
+        listed_account_names(&stdout),
+        [
+            "current",
+            "limited",
+            "offline",
+            "missing",
+            "unavailable",
+            "invalid"
+        ]
+    );
     assert!(listed_account(&stdout, "current").contains("[稼働中]"));
     assert!(listed_account(&stdout, "invalid").contains("[認証無効]"));
     let stderr = String::from_utf8(output.stderr).unwrap();
@@ -1702,7 +1788,10 @@ async fn update_drops_five_hour_usage_and_does_not_restore_absent_weekly_windows
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert_eq!(stdout.lines().count(), names.len() + 1);
-    assert_eq!(listed_account_names(&stdout), names);
+    assert_eq!(
+        listed_account_names(&stdout),
+        ["without_five_hour", "weekly_only", "without_fable"]
+    );
     for (name, fable) in [
         ("weekly_only", None),
         ("without_fable", None),
@@ -1823,12 +1912,13 @@ async fn serve_refreshes_all_six_accounts_before_any_client_request() {
 
     let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let _child = ProxyProcess(
-        std::process::Command::new(env!("CARGO_BIN_EXE_claude-code-proxy"))
+        std::process::Command::new(accounts_test_executable())
             .args(["serve", "--no-monitor", "--port", "0"])
             .env("CCP_CONFIG_DIR", config.path())
             .env("XDG_STATE_HOME", state.path())
             .env("LOCALAPPDATA", state.path())
             .env("CCP_BIND_ADDRESS", "127.0.0.1")
+            .env("CCP_ANTHROPIC_ACTIVE_ACCOUNT", "third")
             .env(
                 "CCP_ANTHROPIC_BASE_URL",
                 format!("http://{}", upstream.local_addr().unwrap()),
@@ -1876,6 +1966,20 @@ async fn serve_refreshes_all_six_accounts_before_any_client_request() {
     })
     .await
     .expect("serve should refresh all accounts without client traffic");
+
+    let output = anthropic_accounts_command(&config, &["list"])
+        .unwrap()
+        .env("XDG_STATE_HOME", state.path())
+        .env("LOCALAPPDATA", state.path())
+        .env_remove("CCP_ANTHROPIC_ACTIVE_ACCOUNT")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        listed_account_names(&stdout),
+        ["third", "forth", "five", "six", "first", "second"]
+    );
 
     for name in names {
         let text = std::fs::read_to_string(usage.join(format!("{name}.json"))).unwrap();
