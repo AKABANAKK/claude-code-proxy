@@ -32,10 +32,20 @@ pub enum Command {
 #[derive(Debug, Subcommand)]
 pub enum AccountsCommand {
     /// Register a token from `claude setup-token` read from standard input
-    Add { name: String },
+    Add {
+        name: String,
+        /// Routing priority (0 to 100); larger values are preferred
+        #[arg(long, default_value_t)]
+        priority: accounts::AccountPriority,
+    },
+    /// Set the routing priority of a registered account (0 to 100)
+    SetPriority {
+        name: String,
+        priority: accounts::AccountPriority,
+    },
     /// List registered accounts, selection status, observed usage, and reset times
     List {
-        /// Optional sort order; defaults to registration order
+        /// Optional sort order; defaults to priority:desc
         #[arg(value_name = "COLUMN:asc|desc", long_help = accounts_sort_help())]
         sort: Option<AccountsListSort>,
     },
@@ -49,6 +59,7 @@ pub enum AccountsCommand {
 enum AccountColumn {
     Name,
     Status,
+    Priority,
     AvailableAt,
     SevenDay,
     SevenDayOi,
@@ -56,9 +67,10 @@ enum AccountColumn {
 }
 
 impl AccountColumn {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Name,
         Self::Status,
+        Self::Priority,
         Self::AvailableAt,
         Self::SevenDay,
         Self::SevenDayOi,
@@ -69,6 +81,7 @@ impl AccountColumn {
         match self {
             Self::Name => "name",
             Self::Status => "status",
+            Self::Priority => "priority",
             Self::AvailableAt => "available_at",
             Self::SevenDay => "7d",
             Self::SevenDayOi => "7d_oi",
@@ -79,7 +92,7 @@ impl AccountColumn {
 
 fn accounts_sort_help() -> String {
     format!(
-        "Sort by <column>:asc or <column>:desc; defaults to registration order.\n\
+        "Sort by <column>:asc or <column>:desc; defaults to priority:desc.\n\
          Columns: {}.\n\
          Usage columns sort numerically, dates chronologically, and name/status by text.\n\
          Unknown values stay last in both directions; ties retain registration order.",
@@ -142,6 +155,11 @@ impl AccountsListSort {
             AccountColumn::Status => {
                 compare_sort_values(Some(left.status), Some(right.status), self.descending)
             }
+            AccountColumn::Priority => compare_sort_values(
+                Some(left.account.priority),
+                Some(right.account.priority),
+                self.descending,
+            ),
             AccountColumn::AvailableAt => compare_sort_values(
                 left.availability.timestamp(),
                 right.availability.timestamp(),
@@ -189,11 +207,11 @@ impl Command {
 fn run_accounts(command: AccountsCommand) -> Result<()> {
     let store = accounts::file_store();
     match command {
-        AccountsCommand::Add { name } => {
+        AccountsCommand::Add { name, priority } => {
             eprintln!("Paste the token from `claude setup-token`:");
             let mut token = String::new();
             std::io::stdin().read_line(&mut token)?;
-            match store.add(&name, &token) {
+            match store.add_with_priority(&name, &token, priority) {
                 Ok(account_count) => {
                     println!(
                         "Registered account {name} ({account_count} accounts) in {}",
@@ -206,6 +224,14 @@ fn run_accounts(command: AccountsCommand) -> Result<()> {
                     crate::logging::exit(2);
                 }
             }
+        }
+        AccountsCommand::SetPriority { name, priority } => {
+            if let Err(err) = store.set_priority(&name, priority) {
+                eprintln!("{err}");
+                crate::logging::exit(2);
+            }
+            println!("Set priority for {name} to {priority}");
+            Ok(())
         }
         AccountsCommand::List { sort } => list_accounts(store.load()?, sort),
         AccountsCommand::Update => {
@@ -293,9 +319,11 @@ fn list_accounts(
             }
         })
         .collect();
-    if let Some(sort) = sort {
-        entries.sort_by(|left, right| sort.compare(left, right));
-    }
+    let sort = sort.unwrap_or(AccountsListSort {
+        column: AccountColumn::Priority,
+        descending: true,
+    });
+    entries.sort_by(|left, right| sort.compare(left, right));
     let mut rows = vec![AccountColumn::ALL.map(|column| column.name().to_owned())];
     rows.extend(entries.into_iter().enumerate().map(|(index, entry)| {
         let AccountListEntry {
@@ -307,6 +335,7 @@ fn list_accounts(
         [
             format!("{}. {}", index + 1, account.name),
             format!("[{status}]"),
+            account.priority.to_string(),
             format_account_availability(availability, &time_zone),
             format!(
                 "{} (reset {})",
@@ -343,13 +372,7 @@ fn list_accounts(
 async fn update_account_usage(accounts: Vec<accounts::StoredAnthropicAccount>) -> usize {
     let usage = UsageFiles::new(paths::state_dir().join("anthropic").join("accounts"));
     let mut pool = AccountPool::new(
-        accounts
-            .into_iter()
-            .map(|account| PoolAccount {
-                name: account.name,
-                token: account.token,
-            })
-            .collect(),
+        accounts.into_iter().map(PoolAccount::from).collect(),
         config::anthropic_switch_threshold(),
         None,
     );

@@ -6,6 +6,7 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 
 use super::account_usage::{ObservedWindow, now_unix_micros, timestamp, window_revision};
+use super::accounts::{AccountPriority, StoredAnthropicAccount};
 use super::ratelimit::{RateLimitObservation, WATCHED_WINDOWS, WindowUsage};
 
 const FIRST_ACCOUNT_INDEX: usize = 0;
@@ -16,6 +17,17 @@ pub(super) const BLOCK_WITHOUT_RESET_HEADER_SECS: u64 = 15 * 60;
 pub struct PoolAccount {
     pub name: String,
     pub token: String,
+    pub priority: AccountPriority,
+}
+
+impl From<StoredAnthropicAccount> for PoolAccount {
+    fn from(account: StoredAnthropicAccount) -> Self {
+        Self {
+            name: account.name,
+            token: account.token,
+            priority: account.priority,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -55,6 +67,19 @@ impl AccountState {
         }
         self.blocked_until
             .is_none_or(|blocked_until| blocked_until <= now_unix_secs)
+    }
+
+    fn remaining_fraction(&self, now: u64) -> Option<f64> {
+        self.windows
+            .values()
+            .filter(|observed| {
+                observed
+                    .usage
+                    .reset_at_unix_secs
+                    .is_none_or(|reset| reset > now)
+            })
+            .map(|observed| (1.0 - observed.usage.utilization).max(0.0))
+            .reduce(f64::min)
     }
 
     fn block_retry_until(&mut self, until: u64) {
@@ -167,28 +192,17 @@ impl AccountPool {
         }
     }
 
-    /// Stays on the active account while it is available, otherwise advances in
-    /// registration order (wrapping to the first). When no account is available, the
-    /// valid account that recovers first becomes active so its upstream response can be
-    /// returned as is. An empty pool or one with only invalid accounts returns `None`.
+    /// Selects by eligibility, descending priority, and descending remaining allowance.
+    /// When both ranks tie, keep the current account or advance in registration order.
     pub fn active(&mut self, now_unix_secs: u64) -> Option<PoolAccount> {
-        if self.accounts.is_empty() {
-            return None;
-        }
-        self.active = self
-            .first_available_from_active(now_unix_secs, &[])
-            .or_else(|| self.earliest_recovering())?;
+        self.active = self.next_account_index(now_unix_secs, &[])?;
         Some(self.accounts[self.active].account.clone())
     }
 
-    /// Chooses the account for the next attempt without reusing an account that already
-    /// rejected this request, even if its block has expired. `None` ends retrying.
+    /// Excludes accounts that have already rejected this request even if a block expires.
     pub fn select(&mut self, now_unix_secs: u64, tried_accounts: &[String]) -> Option<Selection> {
-        let mut account = self.active(now_unix_secs)?;
-        if tried_accounts.contains(&account.name) {
-            self.active = self.first_available_from_active(now_unix_secs, tried_accounts)?;
-            account = self.accounts[self.active].account.clone();
-        }
+        self.active = self.next_account_index(now_unix_secs, tried_accounts)?;
+        let account = self.accounts[self.active].account.clone();
         let account_use = self.account_use_of(self.active);
         self.last_used = Some(self.active);
         Some(Selection {
@@ -372,6 +386,16 @@ impl AccountPool {
         changed
     }
 
+    pub(super) fn update_priorities(&mut self, registered: &[StoredAnthropicAccount]) {
+        for state in &mut self.accounts {
+            if let Some(account) = registered.iter().find(|entry| {
+                entry.name == state.account.name && entry.token == state.account.token
+            }) {
+                state.account.priority = account.priority;
+            }
+        }
+    }
+
     pub(super) fn update_threshold(&mut self, threshold: f64) -> bool {
         if self.threshold == threshold {
             return false;
@@ -516,18 +540,25 @@ impl AccountPool {
         ])
     }
 
-    fn first_available_from_active(
-        &self,
-        now_unix_secs: u64,
-        tried_accounts: &[String],
-    ) -> Option<usize> {
-        let account_count = self.accounts.len();
-        (0..account_count)
-            .map(|offset| (self.active + offset) % account_count)
-            .find(|&index| {
-                let state = &self.accounts[index];
-                state.is_available(now_unix_secs) && !tried_accounts.contains(&state.account.name)
-            })
+    fn next_account_index(&self, now: u64, tried_accounts: &[String]) -> Option<usize> {
+        let mut best = None;
+        for offset in 0..self.accounts.len() {
+            let index = (self.active + offset) % self.accounts.len();
+            let state = &self.accounts[index];
+            if !state.is_available(now) || tried_accounts.contains(&state.account.name) {
+                continue;
+            }
+            // Option puts a known remaining allowance ahead of an unknown one.
+            // A strict comparison keeps the first equal candidate in circular order.
+            let rank = (state.account.priority, state.remaining_fraction(now));
+            if best.is_none_or(|(_, best_rank)| rank > best_rank) {
+                best = Some((index, rank));
+            }
+        }
+        best.map(|(index, _)| index).or_else(|| {
+            self.earliest_recovering()
+                .filter(|&index| !tried_accounts.contains(&self.accounts[index].account.name))
+        })
     }
 
     fn earliest_recovering(&self) -> Option<usize> {
@@ -567,6 +598,7 @@ mod tests {
 
     fn account(name: &str) -> PoolAccount {
         PoolAccount {
+            priority: Default::default(),
             name: name.to_string(),
             token: format!("sk-ant-oat-{name}"),
         }
@@ -643,10 +675,10 @@ mod tests {
         assert_eq!(restored["eligible"], true);
         assert_eq!(restored["windows"]["7d"]["utilization"], 0.23);
         assert!(restored["windows"]["7d_oi"].is_null());
-        // Recovering an account must not interrupt an account that is still usable.
+        // The refreshed account has a known allowance, while second is unobserved.
         assert_eq!(
             active_name(&mut running, NOW_UNIX_SECS).as_deref(),
-            Some("second")
+            Some("first")
         );
         assert_eq!(
             running
@@ -854,6 +886,163 @@ mod tests {
                 false
             );
         }
+    }
+
+    #[test]
+    fn selection_ranks_eligible_accounts_by_priority_then_remaining_allowance() {
+        let accounts = [
+            ("primary", 80),
+            ("peer", 80),
+            ("reserve", 20),
+            ("invalid", 100),
+        ]
+        .into_iter()
+        .map(|(name, priority)| PoolAccount {
+            priority: AccountPriority::try_from(priority).unwrap(),
+            ..account(name)
+        })
+        .collect();
+        let mut pool = AccountPool::new(accounts, THRESHOLD, Some("reserve"));
+        let targets = pool.observation_targets();
+        for (index, window, utilization) in [
+            (0, WEEKLY_WINDOW, 0.10),
+            (0, FABLE_WEEKLY_WINDOW, 0.80),
+            (1, WEEKLY_WINDOW, 0.40),
+            (2, FABLE_WEEKLY_WINDOW, 0.01),
+        ] {
+            pool.observe(
+                &targets[index],
+                StatusCode::OK,
+                &usage(window, utilization, Some(LATE_RECOVERY_UNIX_SECS)),
+                NOW_UNIX_SECS,
+            );
+        }
+        pool.observe(
+            &targets[3],
+            StatusCode::UNAUTHORIZED,
+            &RateLimitObservation::default(),
+            NOW_UNIX_SECS,
+        );
+        assert_eq!(
+            pool.select(NOW_UNIX_SECS, &[]).unwrap().account.name,
+            "peer"
+        );
+
+        pool.observe(
+            &targets[1],
+            StatusCode::OK,
+            &usage(WEEKLY_WINDOW, 0.90, Some(LATE_RECOVERY_UNIX_SECS)),
+            NOW_UNIX_SECS,
+        );
+        assert_eq!(
+            pool.select(NOW_UNIX_SECS, &[]).unwrap().account.name,
+            "primary"
+        );
+        for target in &targets[..2] {
+            pool.observe(
+                target,
+                StatusCode::OK,
+                &usage(FABLE_WEEKLY_WINDOW, 1.0, Some(EARLY_RECOVERY_UNIX_SECS)),
+                NOW_UNIX_SECS,
+            );
+        }
+        assert_eq!(
+            pool.select(NOW_UNIX_SECS, &[]).unwrap().account.name,
+            "reserve"
+        );
+        assert_eq!(
+            pool.select(EARLY_RECOVERY_UNIX_SECS, &[])
+                .unwrap()
+                .account
+                .name,
+            "primary"
+        );
+    }
+
+    #[test]
+    fn expired_remaining_is_unknown_and_equal_ranks_keep_circular_order() {
+        let mut pool = pool_of(&["first", "second", "third"], Some("third"));
+        let targets = pool.observation_targets();
+        for target in &targets {
+            pool.observe(
+                target,
+                StatusCode::OK,
+                &usage(WEEKLY_WINDOW, 0.20, Some(EARLY_RECOVERY_UNIX_SECS)),
+                NOW_UNIX_SECS,
+            );
+        }
+        assert_eq!(
+            pool.select(NOW_UNIX_SECS, &[]).unwrap().account.name,
+            "third"
+        );
+        assert_eq!(
+            pool.select(NOW_UNIX_SECS, &["third".into()])
+                .unwrap()
+                .account
+                .name,
+            "first"
+        );
+        pool.observe(
+            &targets[1],
+            StatusCode::OK,
+            &usage(FABLE_WEEKLY_WINDOW, 0.90, Some(LATE_RECOVERY_UNIX_SECS)),
+            NOW_UNIX_SECS,
+        );
+        // At the weekly reset, second is the only account with a current observation.
+        assert_eq!(
+            pool.select(EARLY_RECOVERY_UNIX_SECS, &[])
+                .unwrap()
+                .account
+                .name,
+            "second"
+        );
+        assert_eq!(
+            pool.select(LATE_RECOVERY_UNIX_SECS, &[])
+                .unwrap()
+                .account
+                .name,
+            "second"
+        );
+    }
+
+    #[test]
+    fn priority_edits_preserve_in_flight_selection_and_credential_identity() {
+        let mut pool = pool_of(&["first", "second"], None);
+        let in_flight = pool.select(NOW_UNIX_SECS, &[]).unwrap();
+        let mut registered = vec![
+            StoredAnthropicAccount {
+                name: "second".into(),
+                token: "sk-ant-oat-second".into(),
+                added_at: 0,
+                priority: 20.try_into().unwrap(),
+            },
+            StoredAnthropicAccount {
+                name: "first".into(),
+                token: "different-token".into(),
+                added_at: 0,
+                priority: 100.try_into().unwrap(),
+            },
+        ];
+        pool.update_priorities(&registered);
+        let next = pool.select(NOW_UNIX_SECS, &[]).unwrap();
+        assert_eq!(next.account.name, "second");
+        pool.observe(
+            &in_flight,
+            StatusCode::UNAUTHORIZED,
+            &RateLimitObservation::default(),
+            NOW_UNIX_SECS,
+        );
+        assert_eq!(
+            pool.usage_snapshot(&in_flight, NOW_UNIX_SECS)["invalid"],
+            true
+        );
+        assert_eq!(pool.usage_snapshot(&next, NOW_UNIX_SECS)["active"], true);
+        registered[1].token = in_flight.account.token.clone();
+        pool.update_priorities(&registered);
+        assert_eq!(
+            pool.select(NOW_UNIX_SECS, &[]).unwrap().account.name,
+            "second"
+        );
     }
 
     #[test]

@@ -2,10 +2,48 @@
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::auth::{AuthStorage, FileAuthStore};
 use crate::paths;
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(try_from = "u8")]
+pub struct AccountPriority(u8);
+
+const PRIORITY_RANGE_ERROR: &str = "priority must be an integer from 0 to 100";
+
+impl TryFrom<u8> for AccountPriority {
+    type Error = &'static str;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        if value <= 100 {
+            Ok(Self(value))
+        } else {
+            Err(PRIORITY_RANGE_ERROR)
+        }
+    }
+}
+
+impl FromStr for AccountPriority {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        value
+            .parse::<u8>()
+            .map_err(|_| PRIORITY_RANGE_ERROR)?
+            .try_into()
+    }
+}
+
+impl fmt::Display for AccountPriority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -14,6 +52,8 @@ pub struct StoredAnthropicAccount {
     pub token: String,
     /// Unix time in milliseconds.
     pub added_at: u64,
+    #[serde(default)]
+    pub priority: AccountPriority,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -23,11 +63,15 @@ pub struct StoredAnthropicAccounts {
 
 pub struct AnthropicAccountStore<S: AuthStorage<StoredAnthropicAccounts>> {
     store: S,
+    lock_path: Option<PathBuf>,
 }
 
 impl<S: AuthStorage<StoredAnthropicAccounts>> AnthropicAccountStore<S> {
     pub fn new(store: S) -> Self {
-        Self { store }
+        Self {
+            store,
+            lock_path: None,
+        }
     }
 
     pub fn load(&self) -> anyhow::Result<StoredAnthropicAccounts> {
@@ -36,6 +80,15 @@ impl<S: AuthStorage<StoredAnthropicAccounts>> AnthropicAccountStore<S> {
 
     /// Returns the number of registered accounts after adding this one.
     pub fn add(&self, name: &str, token: &str) -> anyhow::Result<usize> {
+        self.add_with_priority(name, token, AccountPriority::default())
+    }
+
+    pub fn add_with_priority(
+        &self,
+        name: &str,
+        token: &str,
+        priority: AccountPriority,
+    ) -> anyhow::Result<usize> {
         let name = name.trim();
         let token = token.trim();
         if name.is_empty() {
@@ -44,31 +97,53 @@ impl<S: AuthStorage<StoredAnthropicAccounts>> AnthropicAccountStore<S> {
         if token.is_empty() {
             anyhow::bail!("Claude account token is required");
         }
-        let mut stored = self.load()?;
-        if stored.accounts.iter().any(|account| account.name == name) {
-            anyhow::bail!("Claude account {name} is already registered");
-        }
-        stored.accounts.push(StoredAnthropicAccount {
-            name: name.to_string(),
-            token: token.to_string(),
-            added_at: now_ms(),
-        });
-        let account_count = stored.accounts.len();
-        self.store.save(stored)?;
-        Ok(account_count)
+        self.update(|accounts| {
+            if accounts.iter().any(|account| account.name == name) {
+                anyhow::bail!("Claude account {name} is already registered");
+            }
+            accounts.push(StoredAnthropicAccount {
+                name: name.to_owned(),
+                token: token.to_owned(),
+                added_at: now_ms(),
+                priority,
+            });
+            Ok(accounts.len())
+        })
+    }
+
+    pub fn set_priority(&self, name: &str, priority: AccountPriority) -> anyhow::Result<()> {
+        self.update(|accounts| {
+            let account = accounts
+                .iter_mut()
+                .find(|account| account.name == name)
+                .with_context(|| format!("Claude account {name} is not registered"))?;
+            account.priority = priority;
+            Ok(())
+        })
     }
 
     pub fn remove(&self, name: &str) -> anyhow::Result<()> {
+        self.update(|accounts| {
+            let index = accounts
+                .iter()
+                .position(|account| account.name == name)
+                .with_context(|| format!("Claude account {name} is not registered"))?;
+            accounts.remove(index);
+            Ok(())
+        })
+    }
+
+    fn update<T>(
+        &self,
+        edit: impl FnOnce(&mut Vec<StoredAnthropicAccount>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        // The registry itself is replaced atomically. Lock a stable sibling across
+        // the read and write so concurrent CLI commands keep each other's changes.
+        let _guard = self.lock_path.as_deref().map(lock_registry).transpose()?;
         let mut stored = self.load()?;
-        let Some(index) = stored
-            .accounts
-            .iter()
-            .position(|account| account.name == name)
-        else {
-            anyhow::bail!("Claude account {name} is not registered");
-        };
-        stored.accounts.remove(index);
-        self.store.save(stored)
+        let result = edit(&mut stored.accounts)?;
+        self.store.save(stored)?;
+        Ok(result)
     }
 
     pub fn path(&self) -> String {
@@ -76,13 +151,31 @@ impl<S: AuthStorage<StoredAnthropicAccounts>> AnthropicAccountStore<S> {
     }
 }
 
+pub(super) fn registry_path() -> PathBuf {
+    paths::config_dir().join("anthropic").join("accounts.json")
+}
+
 pub fn file_store() -> AnthropicAccountStore<impl AuthStorage<StoredAnthropicAccounts>> {
-    let file = paths::config_dir()
-        .join("anthropic")
-        .join("accounts.json")
-        .to_string_lossy()
-        .to_string();
-    AnthropicAccountStore::new(AccountFileStorage(FileAuthStore::new(file.clone(), file)))
+    let path = registry_path();
+    let file = path.to_string_lossy().into_owned();
+    AnthropicAccountStore {
+        store: AccountFileStorage(FileAuthStore::new(file.clone(), file)),
+        lock_path: Some(path.with_extension("lock")),
+    }
+}
+
+fn lock_registry(path: &Path) -> anyhow::Result<std::fs::File> {
+    std::fs::create_dir_all(path.parent().context("Missing Claude registry directory")?)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options.open(path)?;
+    lock.lock()?;
+    Ok(lock)
 }
 
 /// Unlike the shared single-credential store, a malformed registry must not become an

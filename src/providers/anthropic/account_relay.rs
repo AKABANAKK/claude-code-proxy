@@ -50,7 +50,32 @@ impl RefreshStamp {
     }
 }
 
+struct PriorityRegistry {
+    path: PathBuf,
+    last_read: tokio::sync::Mutex<Option<RefreshStamp>>,
+}
+
+impl PriorityRegistry {
+    async fn refresh(&self, pool: &Mutex<AccountPool>) -> anyhow::Result<()> {
+        let mut last_read = self.last_read.lock().await;
+        let metadata = match tokio::fs::metadata(&self.path).await {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        let stamp = RefreshStamp::new(&metadata);
+        if last_read.as_ref() != Some(&stamp) {
+            let contents = tokio::fs::read(&self.path).await?;
+            let stored: accounts::StoredAnthropicAccounts = serde_json::from_slice(&contents)?;
+            lock_pool(pool).update_priorities(&stored.accounts);
+            *last_read = Some(stamp);
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct AccountRelay {
+    priority_registry: Option<PriorityRegistry>,
     pool: Option<Arc<Mutex<AccountPool>>>,
     usage_files: Option<Arc<UsageFiles>>,
     last_refresh: Arc<tokio::sync::Mutex<BTreeMap<String, RefreshStamp>>>,
@@ -59,14 +84,20 @@ pub(super) struct AccountRelay {
 
 impl AccountRelay {
     pub(super) fn new() -> Self {
-        Self::with_usage_directory(
+        let mut relay = Self::with_usage_directory(
             registered_account_pool(),
             crate::paths::state_dir().join("anthropic").join("accounts"),
-        )
+        );
+        relay.priority_registry = Some(PriorityRegistry {
+            path: accounts::registry_path(),
+            last_read: Default::default(),
+        });
+        relay
     }
 
     pub(super) fn with_pool(pool: Option<AccountPool>) -> Self {
         Self {
+            priority_registry: None,
             pool: pool.map(|pool| Arc::new(Mutex::new(pool))),
             usage_files: None,
             last_refresh: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
@@ -209,6 +240,7 @@ impl AccountRelay {
             return;
         }
         let observer = Self {
+            priority_registry: None,
             pool: self.pool.clone(),
             usage_files: self.usage_files.clone(),
             last_refresh: self.last_refresh.clone(),
@@ -336,6 +368,17 @@ impl AccountRelay {
             return send_upstream(&client, request, req_id, None, traffic).await;
         };
         let log = create_logger("anthropic");
+        if let Some(registry) = &self.priority_registry
+            && let Err(err) = registry.refresh(pool).await
+        {
+            log.warn(
+                "anthropic_accounts_load_failed",
+                Some(serde_json::Map::from_iter([
+                    ("reqId".into(), serde_json::json!(req_id)),
+                    ("error".into(), serde_json::json!(err.to_string())),
+                ])),
+            );
+        }
         {
             let mut pool = lock_pool(pool);
             if pool.update_threshold(crate::config::anthropic_switch_threshold()) {
@@ -498,14 +541,7 @@ fn registered_account_pool() -> Option<AccountPool> {
     if stored.accounts.is_empty() {
         return None;
     }
-    let pool_accounts = stored
-        .accounts
-        .into_iter()
-        .map(|account| PoolAccount {
-            name: account.name,
-            token: account.token,
-        })
-        .collect();
+    let pool_accounts = stored.accounts.into_iter().map(PoolAccount::from).collect();
     Some(AccountPool::new(
         pool_accounts,
         crate::config::anthropic_switch_threshold(),
@@ -771,6 +807,7 @@ mod tests {
             ["first", "second"]
                 .into_iter()
                 .map(|name| PoolAccount {
+                    priority: Default::default(),
                     name: name.into(),
                     token: format!("synthetic-{name}"),
                 })
@@ -930,6 +967,7 @@ mod tests {
                 ["first", "second"]
                     .into_iter()
                     .map(|name| PoolAccount {
+                        priority: Default::default(),
                         name: name.into(),
                         token: format!("synthetic-{name}"),
                     })
@@ -1079,10 +1117,12 @@ mod tests {
             )
         });
         let relay = AccountRelay {
+            priority_registry: None,
             pool: Some(Arc::new(Mutex::new(AccountPool::new(
                 ["test-first", "test-second"]
                     .into_iter()
                     .map(|name| PoolAccount {
+                        priority: Default::default(),
                         name: name.into(),
                         token: format!("token-{name}"),
                     })
@@ -1154,6 +1194,7 @@ mod tests {
             accounts: ["first", "second", "third", "forth", "five", "six"]
                 .into_iter()
                 .map(|name| accounts::StoredAnthropicAccount {
+                    priority: Default::default(),
                     name: name.into(),
                     token: format!("secret-{name}"),
                     added_at: 0,
@@ -1164,6 +1205,7 @@ mod tests {
             stored.accounts[..2]
                 .iter()
                 .map(|account| PoolAccount {
+                    priority: Default::default(),
                     name: account.name.clone(),
                     token: account.token.clone(),
                 })

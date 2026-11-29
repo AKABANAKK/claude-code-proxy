@@ -173,7 +173,7 @@ tokens with the [Claude accounts commands](/reference/command-reference/#claude-
 | --- | --- | --- | --- |
 | `CCP_ANTHROPIC_BASE_URL` | none | `https://api.anthropic.com` | Changes the Anthropic upstream. |
 | `CCP_ANTHROPIC_SWITCH_THRESHOLD` | `anthropic.switchThreshold` | `0.98` | Switches accounts when any watched usage window reaches this fraction. |
-| `CCP_ANTHROPIC_ACTIVE_ACCOUNT` | none | First registered account | Selects an account by name at startup. Unknown names fall back to the first account. |
+| `CCP_ANTHROPIC_ACTIVE_ACCOUNT` | none | First registered account | Starting point in registration order when priority and remaining allowance tie. Unknown names fall back to the first account. |
 
 The threshold accepts fractions in `(0, 1]`, or percentages greater than `1`
 through `100`: `0.98` and `98` both mean 98%. Invalid values fall through to the
@@ -190,8 +190,14 @@ or for 15 minutes if that time is unavailable. HTTP 429 also blocks the account
 for the integer `retry-after` seconds, or 15 minutes when missing or invalid.
 When several blocks apply, the latest recovery time wins.
 
-The proxy stays on the selected account while it is available, then moves in
-registration order and wraps around. If every valid account is blocked, it
+For each Claude request, available accounts are ranked by priority descending,
+then by remaining allowance descending. Remaining allowance is the lowest
+remaining percentage across the observed weekly windows whose reset has not
+passed. A single current window is enough. Accounts with no current observations
+rank last among accounts of the same priority. Ties start with the current
+account and continue in registration order with wraparound. A preferred account
+becomes selectable again as soon as its block expires.
+If every valid account is blocked, the proxy
 tries the account with the earliest recovery time. HTTP 429 can trigger a retry
 with another account, with at most one attempt per account per request; when
 there is no further selection, the last 429 is returned. Other statuses are not
@@ -199,11 +205,13 @@ retried. HTTP 401 removes that account from selection until a successful explici
 usage refresh or a restart.
 If none remain valid, subsequent requests forward Claude Code's original login.
 
-Registrations and the initial active account are loaded at startup; restart after
-changing them. File changes to `anthropic.switchThreshold` are applied before the
+The proxy loads account names, tokens, and the initial account at startup.
+Restart after adding or removing an account or replacing a token. Use
+`anthropic accounts set-priority <name> <0-100>` to change the priority before
+the next request without restarting. File changes to `anthropic.switchThreshold` are applied before the
 next Claude request and recompute usage blocks. Changing the threshold does not
-cancel an existing HTTP 429 retry deadline. Account selection and block state are held in memory;
-`anthropic accounts list` shows registrations, not live usage or block state.
+cancel an existing HTTP 429 retry deadline. Account selection and block state are held in memory.
+`anthropic accounts list` displays configured priorities and the latest saved usage observations.
 Selection, blocking, invalidation, and retries are recorded in `proxy.log`.
 
 ## Shared compatibility fallbacks
