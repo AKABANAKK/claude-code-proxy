@@ -191,7 +191,7 @@ for the integer `retry-after` seconds, or 15 minutes when missing or invalid.
 When several blocks apply, the latest recovery time wins.
 
 For each Claude request, available accounts are ranked by priority descending,
-then by remaining allowance descending. Remaining allowance is the lowest
+then by remaining allowance ascending. Remaining allowance is the lowest
 remaining percentage across the observed weekly windows whose reset has not
 passed. A single current window is enough. Accounts with no current observations
 rank last among accounts of the same priority. Ties start with the current

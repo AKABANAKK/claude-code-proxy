@@ -148,7 +148,7 @@ proxy replaces the forwarded `Authorization` header with the selected token.
 
 For each Claude request, the proxy chooses the available account with the
 highest priority (0–100, default 0). Among accounts with equal priority, it
-chooses the one with the most remaining allowance. This is the smaller remaining
+chooses the one with the least remaining allowance. This is the smaller remaining
 percentage of the weekly (`7d`) and Fable weekly (`7d_oi`) windows with current
 observations. If only one window is known, the proxy uses it. Unknown allowance
 ranks last within a priority. Ties keep the current account, then follow
