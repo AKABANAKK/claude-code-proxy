@@ -1088,13 +1088,8 @@ fn accounts_test_executable() -> std::ffi::OsString {
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_claude-code-proxy").into())
 }
 
-async fn start_account_test_proxy(
-    config: &TempDir,
-    base_url: &str,
-    threshold: Option<&str>,
-) -> (ProxyProcess, reqwest::Url) {
+fn spawn_test_proxy(config: &TempDir, base_url: &str, threshold: Option<&str>) -> ProxyProcess {
     use std::process::Stdio;
-    use std::time::Duration;
     let mut command = std::process::Command::new(accounts_test_executable());
     command
         .args(["serve", "--no-monitor", "--port", "0"])
@@ -1113,7 +1108,11 @@ async fn start_account_test_proxy(
     if let Some(threshold) = threshold {
         command.env("CCP_ANTHROPIC_SWITCH_THRESHOLD", threshold);
     }
-    let proxy = ProxyProcess(command.spawn().unwrap());
+    ProxyProcess(command.spawn().unwrap())
+}
+
+async fn wait_for_messages_url(config: &TempDir) -> reqwest::Url {
+    use std::time::Duration;
     let port = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let log = std::fs::read_to_string(config.path().join("claude-code-proxy/proxy.log"))
@@ -1134,7 +1133,7 @@ async fn start_account_test_proxy(
     .expect("test proxy should finish its synthetic startup probes");
     let mut messages_url = reqwest::Url::parse("http://127.0.0.1/v1/messages").unwrap();
     messages_url.set_port(Some(port)).unwrap();
-    (proxy, messages_url)
+    messages_url
 }
 
 async fn update_against_mock(
@@ -1234,7 +1233,8 @@ async fn update_releases_cached_blocks_in_a_running_proxy_without_restart() {
         }
         requests
     });
-    let (_proxy, messages_url) = start_account_test_proxy(&config, &base_url, Some("98")).await;
+    let _proxy = spawn_test_proxy(&config, &base_url, Some("98"));
+    let messages_url = wait_for_messages_url(&config).await;
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
@@ -1350,7 +1350,8 @@ async fn running_proxy_selects_by_priority_and_remaining_after_a_live_edit() {
         }
         attempts
     });
-    let (_proxy, messages_url) = start_account_test_proxy(&config, &base_url, Some("98")).await;
+    let _proxy = spawn_test_proxy(&config, &base_url, Some("98"));
+    let messages_url = wait_for_messages_url(&config).await;
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
@@ -1426,7 +1427,8 @@ async fn running_proxy_reloads_changed_switch_threshold_before_selection() {
         }
         messages
     });
-    let (_proxy, messages_url) = start_account_test_proxy(&config, &base_url, None).await;
+    let _proxy = spawn_test_proxy(&config, &base_url, None);
+    let messages_url = wait_for_messages_url(&config).await;
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
