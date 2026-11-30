@@ -6,7 +6,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::http::{HeaderValue, StatusCode, header::AUTHORIZATION};
+use axum::http::{
+    HeaderValue, StatusCode,
+    header::{AUTHORIZATION, RETRY_AFTER},
+};
 use axum::response::Response;
 use futures_util::{StreamExt, stream};
 use serde_json::Value;
@@ -387,10 +390,15 @@ impl AccountRelay {
         }
         let mut tried_accounts = Vec::new();
         let mut rejected = None;
-        loop {
+        let retry_at = loop {
             self.sync_usage_refresh(pool, &log, req_id).await;
-            let Some(selection) = select_account(pool, &tried_accounts) else {
-                break;
+            let selection = {
+                let mut pool = lock_pool(pool);
+                let now = now_unix_secs();
+                let Some(selection) = pool.select(now, &tried_accounts) else {
+                    break pool.next_recovery(now);
+                };
+                selection
             };
             let Some(mut attempt) = request.try_clone() else {
                 return Err(json_error(
@@ -454,10 +462,22 @@ impl AccountRelay {
             }
             tried_accounts.push(selection.account.name);
             rejected = Some(upstream);
-        }
-        match rejected {
-            Some(upstream) => Ok(upstream),
-            None => send_upstream(&client, request, req_id, None, traffic).await,
+        };
+        match (rejected, retry_at) {
+            (Some(upstream), _) => Ok(upstream),
+            (None, Some(until)) => {
+                let mut response = json_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limit_error",
+                    "All registered Claude accounts are currently unavailable. Retry after the indicated delay.",
+                );
+                response.headers_mut().insert(
+                    RETRY_AFTER,
+                    HeaderValue::from(until.saturating_sub(now_unix_secs())),
+                );
+                Err(response)
+            }
+            (None, None) => send_upstream(&client, request, req_id, None, traffic).await,
         }
     }
 }
@@ -593,10 +613,6 @@ fn headers_to_json(headers: &axum::http::HeaderMap) -> Value {
 /// Callers drop the guard within the statement so it is never held across an `.await`.
 fn lock_pool(pool: &Mutex<AccountPool>) -> MutexGuard<'_, AccountPool> {
     pool.lock().expect("anthropic account pool lock")
-}
-
-fn select_account(pool: &Mutex<AccountPool>, tried_accounts: &[String]) -> Option<Selection> {
-    lock_pool(pool).select(now_unix_secs(), tried_accounts)
 }
 
 pub(super) fn upstream_error(
@@ -801,7 +817,7 @@ fn log_pool_events(
 mod tests {
     use super::*;
 
-    fn live_update_pool() -> AccountPool {
+    fn live_update_pool(first_usage: f64) -> AccountPool {
         use super::super::ratelimit::{FABLE_WEEKLY_WINDOW, RateLimitObservation, WindowUsage};
         let mut pool = AccountPool::new(
             ["first", "second"]
@@ -815,14 +831,18 @@ mod tests {
             0.98,
             None,
         );
-        for selection in pool.observation_targets() {
+        for (selection, utilization) in pool
+            .observation_targets()
+            .into_iter()
+            .zip([first_usage, 1.0])
+        {
             pool.observe(
                 &selection,
                 StatusCode::OK,
                 &RateLimitObservation {
                     windows: vec![WindowUsage {
                         window: FABLE_WEEKLY_WINDOW,
-                        utilization: 1.0,
+                        utilization,
                         reset_at_unix_secs: Some(4102444800),
                     }],
                     retry_after_secs: None,
@@ -835,7 +855,7 @@ mod tests {
 
     fn recovered_second_snapshot() -> Value {
         use super::super::ratelimit::{FABLE_WEEKLY_WINDOW, RateLimitObservation, WindowUsage};
-        let mut pool = live_update_pool();
+        let mut pool = live_update_pool(1.0);
         let second = pool.observation_targets()[1].clone();
         pool.observe(
             &second,
@@ -857,7 +877,7 @@ mod tests {
     async fn explicit_update_reaches_idle_pool_without_another_request() {
         let directory = tempfile::TempDir::new().unwrap();
         let relay = AccountRelay::with_usage_directory(
-            Some(live_update_pool()),
+            Some(live_update_pool(1.0)),
             directory.path().to_path_buf(),
         );
         relay.initialize("://invalid").await;
@@ -885,7 +905,7 @@ mod tests {
     async fn usage_watcher_stops_when_relay_is_dropped() {
         let directory = tempfile::TempDir::new().unwrap();
         let relay = AccountRelay::with_usage_directory(
-            Some(live_update_pool()),
+            Some(live_update_pool(1.0)),
             directory.path().to_path_buf(),
         );
         let pool = Arc::downgrade(relay.pool.as_ref().unwrap());
@@ -905,7 +925,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let directory = tempfile::TempDir::new().unwrap();
         let relay = AccountRelay::with_usage_directory(
-            Some(live_update_pool()),
+            Some(live_update_pool(0.90)),
             directory.path().to_path_buf(),
         );
         let updated = recovered_second_snapshot();

@@ -146,20 +146,21 @@ in normally, with `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_API_KEY` unset. Restart
 the proxy after adding or removing accounts. Once accounts are registered, the
 proxy replaces the forwarded `Authorization` header with the selected token.
 
-For each Claude request, the proxy chooses the available account with the
-highest priority (0–100, default 0). Among accounts with equal priority, it
-chooses the one with the least remaining allowance. This is the smaller remaining
-percentage of the weekly (`7d`) and Fable weekly (`7d_oi`) windows with current
-observations. If only one window is known, the proxy uses it. Unknown allowance
-ranks last within a priority. Ties keep the current account, then follow
-registration order with wraparound. `CCP_ANTHROPIC_ACTIVE_ACCOUNT=work` breaks
-a tie at startup. Priority edits apply to the next Claude request.
+For each Claude request, the proxy prefers accounts with observed weekly capacity.
+It selects the highest priority (0–100, default 0), then the highest usage in
+either `7d` or `7d_oi`. If that usage ties, the higher usage in the other window
+wins. A single observed window is enough. Accounts with both usages unknown
+come after every account with confirmed capacity. Equal ranks follow registration
+order from the current account. `CCP_ANTHROPIC_ACTIVE_ACCOUNT=work` breaks a tie
+at startup. Priority edits apply to the next Claude request.
 
 `anthropic accounts list` shows accounts in this selection order using saved
 usage. Blocked accounts follow in order of recovery, and invalid accounts appear last.
 
 An account reaching **98%** usage in either weekly window waits for recovery.
-Set `CCP_ANTHROPIC_SWITCH_THRESHOLD=0.95` (or `95`) to switch at 95%.
+Set `CCP_ANTHROPIC_SWITCH_THRESHOLD=0.95` (or `95`) to switch earlier.
+When every valid account is waiting, the proxy returns HTTP 429 with
+`Retry-After` set to the earliest recovery.
 
 On HTTP 429, the proxy temporarily blocks the account and retries the same
 request with another account, trying each account at most once. If no further

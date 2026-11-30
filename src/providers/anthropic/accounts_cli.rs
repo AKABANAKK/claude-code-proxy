@@ -92,7 +92,7 @@ impl AccountColumn {
 
 fn accounts_sort_help() -> String {
     format!(
-        "Defaults to the proxy's account selection order: available accounts by descending priority, then least remaining allowance.\n\
+        "Defaults to the proxy's account selection order: confirmed capacity first, then descending priority and highest weekly usage.\n\
          To sort by one column, use <column>:asc or <column>:desc.\n\
          Columns: {}.\n\
          Usage columns sort numerically, dates chronologically, and name/status by text.\n\
@@ -136,6 +136,7 @@ struct AccountListEntry<'a> {
     rank: AccountRank,
     account: &'a accounts::StoredAnthropicAccount,
     snapshot: Option<&'a Value>,
+    threshold: f64,
     status: &'static str,
     availability: AccountAvailability,
 }
@@ -317,25 +318,34 @@ fn list_accounts(
             {
                 cursor_index.get_or_insert(index);
             }
+            let saved_threshold = snapshot
+                .and_then(|s| s["switchThreshold"].as_f64())
+                .filter(|v| *v > 0.0 && *v <= 1.0);
+            let threshold = configured_threshold
+                .or(saved_threshold)
+                .unwrap_or(config::DEFAULT_ANTHROPIC_SWITCH_THRESHOLD)
+                .min(config::DEFAULT_ANTHROPIC_SWITCH_THRESHOLD);
             let (availability, rank) = account_list_state(
                 snapshot,
                 account.priority,
                 active,
                 now,
-                configured_threshold,
+                threshold,
+                saved_threshold.is_none_or(|saved| saved == threshold),
             );
             let status = match rank {
                 AccountRank::Invalid => "認証無効",
                 AccountRank::Blocked(_) => "リセット待ち",
-                AccountRank::Available(..) if active => "稼働中",
-                AccountRank::Available(_, Some(_)) => "残あり",
-                AccountRank::Available(_, None) => "未確認",
+                _ if active => "稼働中",
+                AccountRank::Available(..) => "残あり",
+                AccountRank::Unobserved(_) => "未確認",
             };
             AccountListEntry {
                 registration_index: index,
                 rank,
                 account,
                 snapshot,
+                threshold,
                 status,
                 availability,
             }
@@ -355,6 +365,7 @@ fn list_accounts(
         let AccountListEntry {
             account,
             snapshot,
+            threshold,
             status,
             availability,
             ..
@@ -366,12 +377,12 @@ fn list_accounts(
             format_account_availability(availability, &time_zone),
             format!(
                 "{} (reset {})",
-                format_window_usage(snapshot, "7d", now),
+                format_window_usage(snapshot, "7d", now, threshold),
                 format_window_reset_date(snapshot, "7d", &time_zone),
             ),
             format!(
                 "{} (reset {})",
-                format_window_usage(snapshot, "7d_oi", now),
+                format_window_usage(snapshot, "7d_oi", now, threshold),
                 format_window_reset_date(snapshot, "7d_oi", &time_zone),
             ),
             format_account_added_date(account.added_at),
@@ -405,7 +416,7 @@ fn sort_by_use_order(entries: &mut [AccountListEntry<'_>], mut cursor: usize) {
             .unwrap_or(Ordering::Equal)
     });
     for tied in entries.chunk_by_mut(|left, right| left.rank == right.rank) {
-        if !matches!(tied[0].rank, AccountRank::Available(..)) {
+        if matches!(tied[0].rank, AccountRank::Invalid | AccountRank::Blocked(_)) {
             break;
         }
         // The relay scans from the last selection when it moves to another candidate.
@@ -528,25 +539,19 @@ fn account_list_state(
     priority: accounts::AccountPriority,
     active: bool,
     now: u64,
-    configured_threshold: Option<f64>,
+    threshold: f64,
+    same_threshold: bool,
 ) -> (AccountAvailability, AccountRank) {
     let Some(snapshot) = snapshot else {
         return (
             AccountAvailability::Unknown,
-            AccountRank::Available(priority, None),
+            AccountRank::Unobserved(priority),
         );
     };
     if snapshot["invalid"].as_bool() == Some(true) {
         return (AccountAvailability::Invalid, AccountRank::Invalid);
     }
 
-    let saved_threshold = snapshot["switchThreshold"]
-        .as_f64()
-        .filter(|v| *v > 0.0 && *v <= 1.0);
-    let threshold = configured_threshold
-        .or(saved_threshold)
-        .unwrap_or(config::DEFAULT_ANTHROPIC_SWITCH_THRESHOLD);
-    let same_threshold = saved_threshold.is_none_or(|saved| saved == threshold);
     // A threshold edit recomputes quota blocks. Keep a known 429 deadline,
     // including the aggregate used by snapshots predating separate retry deadlines.
     let legacy_retry =
@@ -555,7 +560,7 @@ fn account_list_state(
         .as_u64()
         .filter(|_| same_threshold || legacy_retry);
     let mut blocked_until = saved_block.max(snapshot["retryAfterUntilUnixSecs"].as_u64());
-    let windows = ratelimit::WATCHED_WINDOWS.into_iter().filter_map(|window| {
+    let windows = ratelimit::WATCHED_WINDOWS.map(|window| {
         let raw = &snapshot["windows"][window];
         let utilization = raw["utilization"]
             .as_f64()
@@ -564,7 +569,7 @@ fn account_list_state(
     });
     let mut has_quota_reset = false;
     let mut missing_quota_reset = false;
-    for (raw, utilization, reset) in windows.clone() {
+    for (raw, utilization, reset) in windows.into_iter().flatten() {
         if utilization < threshold {
             continue;
         }
@@ -590,8 +595,13 @@ fn account_list_state(
     if same_threshold && blocked_until.is_none() && snapshot["eligible"] == false {
         return (AccountAvailability::Unknown, AccountRank::Blocked(None));
     }
-    let rank = AccountRank::available(priority, now, windows.map(|(_, used, reset)| (used, reset)));
-    let availability = if active || matches!(rank, AccountRank::Available(_, Some(_))) {
+    let rank = AccountRank::available(
+        priority,
+        now,
+        threshold,
+        windows.map(|w| w.map(|(_, used, reset)| (used, reset))),
+    );
+    let availability = if active || matches!(rank, AccountRank::Available(..)) {
         AccountAvailability::Now
     } else {
         AccountAvailability::Unknown
@@ -608,7 +618,7 @@ fn format_account_availability(availability: AccountAvailability, time_zone: &Ti
     }
 }
 
-fn format_window_usage(snapshot: Option<&Value>, window: &str, now: u64) -> String {
+fn format_window_usage(snapshot: Option<&Value>, window: &str, now: u64, threshold: f64) -> String {
     let Some(usage) = snapshot.map(|snapshot| &snapshot["windows"][window]) else {
         return "--".into();
     };
@@ -616,10 +626,18 @@ fn format_window_usage(snapshot: Option<&Value>, window: &str, now: u64) -> Stri
         return "--".into();
     };
     let percent = utilization * 100.0;
-    let stale = usage["resetAtUnixSecs"]
-        .as_u64()
-        .is_some_and(|reset| reset <= now);
-    format!("{percent:.1}%{}", if stale { "*" } else { "" })
+    // Preserve the reported precision so an available 97.99% is visibly below 98%.
+    let decimals = utilization
+        .to_string()
+        .split_once('.')
+        .map_or(1, |(_, digits)| digits.len().saturating_sub(2).max(1));
+    let deadline = if utilization >= threshold {
+        saved_window_deadline(usage)
+    } else {
+        usage["resetAtUnixSecs"].as_u64()
+    };
+    let stale = deadline.is_some_and(|reset| reset <= now);
+    format!("{percent:.decimals$}%{}", if stale { "*" } else { "" })
 }
 
 fn window_utilization(snapshot: Option<&Value>, window: &str) -> Option<f64> {

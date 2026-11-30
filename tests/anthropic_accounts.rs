@@ -456,7 +456,7 @@ fn list_shows_selection_reset_wait_and_remaining_usage_percentages() {
     let current = listed_account(&stdout, "current");
     assert!(current.contains("[稼働中]"));
     assert!(!current.contains("12.3%"));
-    assert_eq!(listed_cell(&stdout, "current", "7d"), "56.8% (reset --)");
+    assert_eq!(listed_cell(&stdout, "current", "7d"), "56.78% (reset --)");
     assert_eq!(listed_cell(&stdout, "current", "7d_oi"), "7.0% (reset --)");
     let waiting = listed_account(&stdout, "waiting");
     assert!(waiting.contains("[リセット待ち]"));
@@ -795,7 +795,47 @@ fn list_defaults_to_use_order_and_supports_explicit_available_at_sort() {
 }
 
 #[test]
-fn default_list_follows_circular_ties_and_the_earliest_blocked_fallback() {
+fn list_rechecks_old_thresholds_and_expires_exhausted_usage_without_a_reset() {
+    let config = TempDir::new().unwrap();
+    register_list_fixture(&config, &["old-limit", "elapsed", "partial", "ready"]);
+    for (name, windows) in [
+        (
+            "old-limit",
+            serde_json::json!({"7d_oi":{"utilization":0.98,"resetAtUnixSecs":4102444800_u64}}),
+        ),
+        (
+            "elapsed",
+            serde_json::json!({"7d":{"utilization":0.99,"observedAtUnixSecs":1}}),
+        ),
+        (
+            "partial",
+            serde_json::json!({"7d":{"utilization":0.98,"observedAtUnixSecs":1},"7d_oi":{"utilization":0.15}}),
+        ),
+        ("ready", serde_json::json!({"7d":{"utilization":0.75}})),
+    ] {
+        write_list_usage(
+            &config,
+            name,
+            serde_json::json!({
+                "account":name, "eligible":true, "switchThreshold":1.0, "windows":windows
+            }),
+        );
+    }
+    let output = list_output(&config);
+    assert_eq!(
+        listed_account_names(&output),
+        ["ready", "partial", "elapsed", "old-limit"]
+    );
+    assert_eq!(listed_cell(&output, "elapsed", "status"), "[未確認]");
+    assert!(listed_cell(&output, "partial", "7d").starts_with("98.0%*"));
+    assert_eq!(
+        listed_cell(&output, "old-limit", "status"),
+        "[リセット待ち]"
+    );
+}
+
+#[test]
+fn default_list_follows_circular_ties_and_displays_the_earliest_recovery() {
     let config = TempDir::new().unwrap();
     let names = ["first", "second", "third", "fourth"];
     register_list_fixture(&config, &names);
@@ -1275,7 +1315,8 @@ async fn update_releases_cached_blocks_in_a_running_proxy_without_restart() {
     let base_url = format!("http://{}", upstream.local_addr().unwrap());
     let mock = tokio::spawn(async move {
         let mut requests = Vec::new();
-        for _ in 0..4 {
+        // Two startup probes and the request after recovery reach the upstream.
+        for _ in 0..3 {
             let (mut stream, _) = upstream.accept().await.unwrap();
             let (headers, body) = read_probe_request(&mut stream).await;
             let response = if body["max_tokens"] == 1 {
@@ -1308,7 +1349,11 @@ async fn update_releases_cached_blocks_in_a_running_proxy_without_restart() {
     };
     let before = request().send().await.unwrap();
     assert_eq!(before.status(), 429);
-    before.bytes().await.unwrap();
+    assert!(before.headers().contains_key("retry-after"));
+    assert_eq!(
+        before.json::<serde_json::Value>().await.unwrap()["error"]["type"],
+        "rate_limit_error"
+    );
     let updated = update_against_mock(
         &config,
         &[("first", Some(concat!(
@@ -1361,12 +1406,21 @@ async fn update_releases_cached_blocks_in_a_running_proxy_without_restart() {
 }
 
 #[tokio::test]
-async fn running_proxy_selects_by_priority_and_remaining_after_a_live_edit() {
+async fn running_proxy_and_list_rank_by_priority_and_highest_weekly_usage() {
     use std::time::Duration;
     use tokio::io::AsyncWriteExt;
 
     let config = TempDir::new().unwrap();
-    for (name, priority) in [("second", "100"), ("third", "0"), ("first", "100")] {
+    let accounts = [
+        ("second", "100"),
+        ("third", "0"),
+        ("tied", "100"),
+        ("unknown", "100"),
+        ("limited", "100"),
+        ("limited-oi", "100"),
+        ("first", "100"),
+    ];
+    for (name, priority) in accounts {
         anthropic_accounts_command(&config, &["add", name, "--priority", priority])
             .unwrap()
             .write_stdin(format!("test-token-{name}\n"))
@@ -1377,11 +1431,12 @@ async fn running_proxy_selects_by_priority_and_remaining_after_a_live_edit() {
     let base_url = format!("http://{}", upstream.local_addr().unwrap());
     let mock = tokio::spawn(async move {
         let mut attempts = Vec::new();
-        for _ in 0..7 {
+        for _ in 0..accounts.len() + 4 {
             let (mut stream, _) = upstream.accept().await.unwrap();
             let (headers, body) = read_probe_request(&mut stream).await;
-            let name = ["first", "second", "third"]
+            let name = accounts
                 .into_iter()
+                .map(|(name, _)| name)
                 .find(|name| headers.contains(&format!("Bearer test-token-{name}\r\n")))
                 .unwrap();
             let message = body["messages"][0]["content"].as_str().unwrap();
@@ -1390,24 +1445,35 @@ async fn running_proxy_selects_by_priority_and_remaining_after_a_live_edit() {
             } else {
                 "200 OK"
             };
-            let usage = match name {
-                "first" => {
-                    "anthropic-ratelimit-unified-7d-utilization: 0.10\r\nanthropic-ratelimit-unified-7d_oi-utilization: 0.80"
-                }
-                "second" => "anthropic-ratelimit-unified-7d-utilization: 0.40",
-                _ => "anthropic-ratelimit-unified-7d-utilization: 0.95",
+            let (weekly, fable) = match name {
+                "first" => (Some("0.10"), Some("0.9799")),
+                "tied" => (Some("0.9799"), Some("0.05")),
+                "second" => (Some("0.40"), None),
+                "third" => (Some("0.97999"), None),
+                "limited" => (Some("0.98"), Some("0.02")),
+                "limited-oi" => (Some("0.01"), Some("0.98")),
+                "unknown" => (None, None),
+                _ => unreachable!(),
             };
+            let mut usage = String::new();
+            for (window, value) in [("7d", weekly), ("7d_oi", fable)] {
+                if let Some(value) = value {
+                    usage.push_str(&format!(
+                        "anthropic-ratelimit-unified-{window}-utilization: {value}\r\nanthropic-ratelimit-unified-{window}-reset: 4102444800\r\n"
+                    ));
+                }
+            }
             if body["max_tokens"] != 1 {
                 attempts.push((message.to_owned(), name));
             }
             let response = format!(
-                "HTTP/1.1 {status}\r\ncontent-length: 2\r\nconnection: close\r\n{usage}\r\n\r\n{{}}"
+                "HTTP/1.1 {status}\r\ncontent-length: 2\r\nconnection: close\r\n{usage}\r\n{{}}"
             );
             stream.write_all(response.as_bytes()).await.unwrap();
         }
         attempts
     });
-    let _proxy = spawn_test_proxy(&config, &base_url, Some("98"));
+    let _proxy = spawn_test_proxy(&config, &base_url, Some("100"));
     let messages_url = wait_for_messages_url(&config).await;
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -1422,14 +1488,34 @@ async fn running_proxy_selects_by_priority_and_remaining_after_a_live_edit() {
                 .success();
         }
         let expected = if message == "before" {
-            ["first", "second", "third"]
+            [
+                "first",
+                "tied",
+                "second",
+                "third",
+                "unknown",
+                "limited",
+                "limited-oi",
+            ]
         } else {
-            ["third", "first", "second"]
+            [
+                "third",
+                "first",
+                "tied",
+                "second",
+                "unknown",
+                "limited",
+                "limited-oi",
+            ]
         };
+        let output = list_output(&config);
+        assert_eq!(listed_account_names(&output), expected, "{message}");
+        assert!(listed_cell(&output, "first", "7d_oi").starts_with("97.99%"));
+        assert!(listed_cell(&output, "third", "7d").starts_with("97.999%"));
+        assert_eq!(listed_cell(&output, "limited", "status"), "[リセット待ち]");
         assert_eq!(
-            listed_account_names(&list_output(&config)),
-            expected,
-            "{message}"
+            listed_cell(&output, "limited-oi", "status"),
+            "[リセット待ち]"
         );
         let response = client
             .post(messages_url.clone())

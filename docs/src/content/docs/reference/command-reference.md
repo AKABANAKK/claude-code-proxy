@@ -116,9 +116,11 @@ request. `list` displays an aligned table with the following sortable columns.
 | `added_at` | Registration date | Full registration timestamp |
 
 `list` defaults to the proxy's selection order using the latest saved usage.
-Available accounts appear first, by priority descending and then by remaining
-allowance ascending. The smaller remaining percentage across current weekly
-windows determines the order. Unknown allowance comes last within a priority.
+Accounts with confirmed capacity appear first. They are sorted by priority
+descending, then by the higher usage of `7d` and `7d_oi` descending. If their
+maximum usage ties, the higher usage in the other window comes first. One current
+window is enough to rank an account. Accounts with both windows unknown follow
+all accounts with confirmed capacity, ordered by priority descending.
 For equal ranks, the list follows registration order from the current account
 with wraparound, as the proxy does when moving to the next candidate.
 Temporarily blocked accounts follow in recovery order, with unknown recovery
@@ -140,8 +142,9 @@ unknown.
 Status labels are `稼働中` (selected),
 `リセット待ち` (blocked until recovery), and `残あり` (available with observed usage).
 Unobserved accounts show `未確認`, and invalid credentials show `認証無効`.
-Usage comes from the proxy's saved observations: `--` means unknown, and `*`
-marks a previous value whose reset time has passed. Listing accounts makes no
+Usage percentages retain the precision of the saved observation. `--` means
+unknown and `*` marks a value whose reset time or fallback wait has passed.
+Listing accounts makes no
 upstream requests and never prints tokens. `remove` deletes the named local
 registration without revoking its upstream token. Successful commands, including
 an empty `list`, exit with status 0. Empty names or tokens, duplicate names, and
