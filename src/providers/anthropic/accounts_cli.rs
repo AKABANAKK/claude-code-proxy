@@ -96,7 +96,8 @@ fn accounts_sort_help() -> String {
          To sort by one column, use <column>:asc or <column>:desc.\n\
          Columns: {}.\n\
          Usage columns sort numerically, dates chronologically, and name/status by text.\n\
-         For column sorts, unknown values stay last and ties retain registration order.",
+         Column sorts show accounts available now first in both directions.\n\
+         Within each group, unknown column values stay last and ties retain registration order.",
         AccountColumn::ALL.map(AccountColumn::name).join(", ")
     )
 }
@@ -142,7 +143,7 @@ struct AccountListEntry<'a> {
 }
 
 impl AccountsListSort {
-    fn compare(self, left: &AccountListEntry<'_>, right: &AccountListEntry<'_>) -> Ordering {
+    fn compare_column(self, left: &AccountListEntry<'_>, right: &AccountListEntry<'_>) -> Ordering {
         let compare_window = |window| {
             compare_sort_values(
                 window_utilization(left.snapshot, window),
@@ -352,7 +353,13 @@ fn list_accounts(
         })
         .collect();
     if let Some(sort) = sort {
-        entries.sort_by(|left, right| sort.compare(left, right));
+        entries.sort_by(|left, right| {
+            let left_ready = left.availability == AccountAvailability::Now;
+            let right_ready = right.availability == AccountAvailability::Now;
+            right_ready
+                .cmp(&left_ready)
+                .then_with(|| sort.compare_column(left, right))
+        });
     } else {
         let start = cursor_index.or_else(|| {
             let name = config::anthropic_active_account()?;

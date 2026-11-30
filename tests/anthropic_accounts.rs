@@ -278,29 +278,37 @@ fn account_priorities_support_legacy_files_and_stable_numeric_sorting() {
 }
 
 #[test]
-fn list_sorts_accounts_in_both_directions() {
+fn list_sorts_each_availability_group_in_both_directions() {
     let config = TempDir::new().unwrap();
     let names = ["bravo", "unknown", "alpha", "tie", "charlie", "invalid"];
     register_list_fixture(&config, &names);
     let registry = config.path().join("anthropic/accounts.json");
     let mut registrations: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
-    for (account, added_at) in registrations["accounts"]
+    for (account, (added_at, priority)) in registrations["accounts"]
         .as_array_mut()
         .unwrap()
         .iter_mut()
-        .zip([5000, 2000, 6000, 6000, 1000, 4000])
+        .zip([
+            (5000, 100),
+            (2000, 0),
+            (6000, 100),
+            (6000, 0),
+            (1000, 100),
+            (4000, 50),
+        ])
     {
         account["addedAt"] = serde_json::json!(added_at);
+        account["priority"] = serde_json::json!(priority);
     }
     std::fs::write(&registry, serde_json::to_vec(&registrations).unwrap()).unwrap();
     let registrations = std::fs::read(&registry).unwrap();
     let reset = 4102444800_u64;
     for (name, active, weekly, weekly_oi, delay) in [
-        ("bravo", false, 0.2, 1.01, 300),
-        ("alpha", true, 0.8, 0.2, 0),
-        ("tie", false, 0.8, 0.2, 0),
-        ("charlie", false, 0.1, 1.05, 100),
+        ("bravo", false, Some(0.2), 1.01, 300),
+        ("alpha", true, None, 0.2, 0),
+        ("tie", false, Some(0.8), 0.2, 0),
+        ("charlie", false, Some(0.1), 1.05, 100),
     ] {
         write_list_usage(
             &config,
@@ -345,19 +353,27 @@ fn list_sorts_accounts_in_both_directions() {
     for (sort, expected) in [
         (
             "name:asc",
-            ["alpha", "bravo", "charlie", "invalid", "tie", "unknown"],
+            ["alpha", "tie", "bravo", "charlie", "invalid", "unknown"],
         ),
         (
             "name:desc",
-            ["unknown", "tie", "invalid", "charlie", "bravo", "alpha"],
+            ["tie", "alpha", "unknown", "invalid", "charlie", "bravo"],
         ),
         (
             "status:asc",
-            ["bravo", "charlie", "unknown", "tie", "alpha", "invalid"],
+            ["tie", "alpha", "bravo", "charlie", "unknown", "invalid"],
         ),
         (
             "status:desc",
-            ["invalid", "alpha", "tie", "unknown", "bravo", "charlie"],
+            ["alpha", "tie", "invalid", "unknown", "bravo", "charlie"],
+        ),
+        (
+            "priority:asc",
+            ["tie", "alpha", "unknown", "invalid", "bravo", "charlie"],
+        ),
+        (
+            "priority:desc",
+            ["alpha", "tie", "bravo", "charlie", "invalid", "unknown"],
         ),
         (
             "available_at:asc",
@@ -365,15 +381,15 @@ fn list_sorts_accounts_in_both_directions() {
         ),
         (
             "available_at:desc",
-            ["bravo", "charlie", "alpha", "tie", "unknown", "invalid"],
+            ["alpha", "tie", "bravo", "charlie", "unknown", "invalid"],
         ),
         (
             "7d:asc",
-            ["charlie", "bravo", "alpha", "tie", "unknown", "invalid"],
+            ["tie", "alpha", "charlie", "bravo", "unknown", "invalid"],
         ),
         (
             "7d:desc",
-            ["alpha", "tie", "bravo", "charlie", "unknown", "invalid"],
+            ["tie", "alpha", "bravo", "charlie", "unknown", "invalid"],
         ),
         (
             "7d_oi:asc",
@@ -381,11 +397,11 @@ fn list_sorts_accounts_in_both_directions() {
         ),
         (
             "7d_oi:desc",
-            ["charlie", "bravo", "alpha", "tie", "unknown", "invalid"],
+            ["alpha", "tie", "charlie", "bravo", "unknown", "invalid"],
         ),
         (
             "added_at:asc",
-            ["charlie", "unknown", "invalid", "bravo", "alpha", "tie"],
+            ["alpha", "tie", "charlie", "unknown", "invalid", "bravo"],
         ),
         (
             "added_at:desc",
