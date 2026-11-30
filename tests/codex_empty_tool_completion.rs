@@ -46,6 +46,22 @@ impl Drop for Child {
     }
 }
 
+fn write_synthetic_codex_auth(dir: &std::path::Path) -> std::path::PathBuf {
+    let codex = dir.join("codex");
+    std::fs::create_dir(&codex).unwrap();
+    let path = codex.join("auth.json");
+    std::fs::write(
+        &path,
+        json!({"tokens": {
+            "access_token": "synthetic-access", "refresh_token": "synthetic-refresh",
+            "account_id": "synthetic-account"
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    path
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_process_empty_tool_completion_preserves_negative_cases() {
     for transport in ["http", "websocket"] {
@@ -97,18 +113,7 @@ async fn real_process_empty_tool_completion_preserves_negative_cases() {
             }
         });
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("codex")).unwrap();
-        std::fs::write(
-            dir.path().join("codex/auth.json"),
-            json!({
-                "tokens": {
-                    "access_token":"synthetic-access","refresh_token":"synthetic-refresh",
-                    "account_id":"synthetic-account"
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
+        let auth = write_synthetic_codex_auth(dir.path());
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -121,7 +126,7 @@ async fn real_process_empty_tool_completion_preserves_negative_cases() {
             .env("XDG_CONFIG_HOME", dir.path().join("xdg-config"))
             .args(["serve", "--port", &port.to_string(), "--no-monitor"])
             .env("CCP_CONFIG_DIR", dir.path())
-            .env("CCP_CODEX_AUTH_FILE", dir.path().join("codex/auth.json"))
+            .env("CCP_CODEX_AUTH_FILE", auth)
             .env("XDG_STATE_HOME", dir.path().join("state"))
             .env("CCP_CODEX_TRANSPORT", transport)
             .env("CCP_CODEX_BASE_URL", format!("http://{upstream}"))
@@ -317,16 +322,7 @@ async fn real_process_stateful_auto_empty_tool_completion_with_tokens_reminder()
     });
 
     let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join("codex")).unwrap();
-    std::fs::write(
-        dir.path().join("codex/auth.json"),
-        json!({
-            "access":"synthetic-access","refresh":"synthetic-refresh",
-            "expires":4_102_444_800_000_i64,"account_id":"synthetic-account"
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let auth = write_synthetic_codex_auth(dir.path());
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -339,6 +335,7 @@ async fn real_process_stateful_auto_empty_tool_completion_with_tokens_reminder()
         .env("XDG_CONFIG_HOME", dir.path().join("xdg-config"))
         .args(["serve", "--port", &port.to_string(), "--no-monitor"])
         .env("CCP_CONFIG_DIR", dir.path())
+        .env("CCP_CODEX_AUTH_FILE", auth)
         .env("XDG_STATE_HOME", dir.path().join("state"))
         .env("CCP_CODEX_TRANSPORT", "auto")
         .env("CCP_CODEX_BASE_URL", format!("http://{upstream}"))
