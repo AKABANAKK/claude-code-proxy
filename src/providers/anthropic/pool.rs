@@ -31,25 +31,31 @@ impl From<StoredAnthropicAccount> for PoolAccount {
     }
 }
 
-/// Higher ranks are preferred. Only available accounts use the circular tie-break.
+/// Compare confirmation of capacity first, then priority and weekly usage.
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 pub(super) enum AccountRank {
     Invalid,
     Blocked(Option<Reverse<u64>>),
-    Available(AccountPriority, Option<Reverse<f64>>),
+    Unobserved(AccountPriority),
+    Available(AccountPriority, f64, Option<f64>),
 }
 
 impl AccountRank {
     pub(super) fn available(
         priority: AccountPriority,
         now: u64,
-        windows: impl Iterator<Item = (f64, Option<u64>)>,
+        threshold: f64,
+        windows: [Option<(f64, Option<u64>)>; 2],
     ) -> Self {
-        let remaining = windows
-            .filter(|(_, reset)| reset.is_none_or(|at| at > now))
-            .map(|(utilization, _)| (1.0 - utilization).max(0.0))
-            .reduce(f64::min);
-        Self::Available(priority, remaining.map(Reverse))
+        let [weekly, fable] = windows.map(|window| {
+            let (used, reset) = window?;
+            (used < threshold && reset.is_none_or(|at| at > now)).then_some(used)
+        });
+        match (weekly, fable) {
+            (Some(a), Some(b)) => Self::Available(priority, a.max(b), Some(a.min(b))),
+            (Some(used), None) | (None, Some(used)) => Self::Available(priority, used, None),
+            (None, None) => Self::Unobserved(priority),
+        }
     }
 }
 
@@ -205,12 +211,12 @@ impl AccountPool {
             accounts: accounts.into_iter().map(AccountState::new).collect(),
             active,
             last_used: None,
-            threshold,
+            threshold: threshold.min(crate::config::DEFAULT_ANTHROPIC_SWITCH_THRESHOLD),
         }
     }
 
-    /// Selects by eligibility, descending priority, and ascending remaining allowance.
-    /// When both ranks tie, keep the current account or advance in registration order.
+    /// Prefer confirmed capacity, then descending priority and weekly utilization.
+    /// Equal ranks follow registration order starting at the current account.
     pub fn active(&mut self, now_unix_secs: u64) -> Option<PoolAccount> {
         self.active = self.next_account_index(now_unix_secs, &[])?;
         Some(self.accounts[self.active].account.clone())
@@ -414,6 +420,7 @@ impl AccountPool {
     }
 
     pub(super) fn update_threshold(&mut self, threshold: f64) -> bool {
+        let threshold = threshold.min(crate::config::DEFAULT_ANTHROPIC_SWITCH_THRESHOLD);
         if self.threshold == threshold {
             return false;
         }
@@ -571,33 +578,34 @@ impl AccountPool {
             if !state.is_available(now) || tried_accounts.contains(&state.account.name) {
                 continue;
             }
-            // Prefer smaller known allowances. Unobserved allowances rank last.
             // A strict comparison keeps the first equal candidate in circular order.
             let rank = AccountRank::available(
                 state.account.priority,
                 now,
-                state
-                    .windows
-                    .values()
-                    .map(|w| (w.usage.utilization, w.usage.reset_at_unix_secs)),
+                self.threshold,
+                WATCHED_WINDOWS.map(|window| {
+                    state.windows.get(window).map(|observed| {
+                        (
+                            observed.usage.utilization,
+                            observed.usage.reset_at_unix_secs,
+                        )
+                    })
+                }),
             );
             if best.is_none_or(|(_, best_rank)| rank > best_rank) {
                 best = Some((index, rank));
             }
         }
-        best.map(|(index, _)| index).or_else(|| {
-            self.earliest_recovering()
-                .filter(|&index| !tried_accounts.contains(&self.accounts[index].account.name))
-        })
+        best.map(|(index, _)| index)
     }
 
-    fn earliest_recovering(&self) -> Option<usize> {
+    pub(super) fn next_recovery(&self, now: u64) -> Option<u64> {
         self.accounts
             .iter()
-            .enumerate()
-            .filter(|(_, state)| !state.invalid)
-            .min_by_key(|(_, state)| state.blocked_until)
-            .map(|(index, _)| index)
+            .filter(|state| !state.invalid)
+            .filter_map(|state| state.blocked_until)
+            .filter(|until| *until > now)
+            .min()
     }
 
     fn account_use_of(&self, index: usize) -> AccountUse {
@@ -832,7 +840,9 @@ mod tests {
             },
             NOW_UNIX_SECS,
         );
-        assert!(pool.update_threshold(0.99));
+        assert!(!pool.update_threshold(0.99));
+        assert_eq!(pool.threshold(), 0.98);
+        assert!(pool.update_threshold(0.97));
         assert_eq!(
             pool.usage_snapshot(&first, NOW_UNIX_SECS)["eligible"],
             false
@@ -1247,7 +1257,7 @@ mod tests {
     }
 
     #[test]
-    fn usage_without_reset_blocks_for_default_period() {
+    fn exhausted_usage_without_reset_becomes_unobserved_after_the_default_wait() {
         let mut pool = pool_of(&["first", "second"], None);
 
         let events = answer(
@@ -1266,6 +1276,25 @@ mod tests {
                 },
                 until_unix_secs: NOW_UNIX_SECS + BLOCK_WITHOUT_RESET_HEADER_SECS,
             }]
+        );
+        let targets = pool.observation_targets();
+        pool.observe(
+            &targets[1],
+            StatusCode::OK,
+            &usage(WEEKLY_WINDOW, 0.20, None),
+            NOW_UNIX_SECS,
+        );
+        let after_wait = NOW_UNIX_SECS + BLOCK_WITHOUT_RESET_HEADER_SECS;
+        assert_eq!(
+            active_name(&mut pool, after_wait).as_deref(),
+            Some("second")
+        );
+        assert_eq!(
+            pool.select(after_wait, &["second".into()])
+                .unwrap()
+                .account
+                .name,
+            "first"
         );
     }
 
@@ -1352,7 +1381,7 @@ mod tests {
     }
 
     #[test]
-    fn all_blocked_selects_earliest_recovery() {
+    fn all_blocked_waits_until_the_earliest_recovery() {
         let mut pool = pool_of(&["first", "second", "third"], None);
         for recovery_unix_secs in [
             LATE_RECOVERY_UNIX_SECS,
@@ -1366,8 +1395,13 @@ mod tests {
             );
         }
 
+        assert_eq!(pool.select(NOW_UNIX_SECS, &[]), None);
         assert_eq!(
-            active_name(&mut pool, NOW_UNIX_SECS).as_deref(),
+            pool.next_recovery(NOW_UNIX_SECS),
+            Some(EARLY_RECOVERY_UNIX_SECS)
+        );
+        assert_eq!(
+            active_name(&mut pool, EARLY_RECOVERY_UNIX_SECS).as_deref(),
             Some("second")
         );
     }

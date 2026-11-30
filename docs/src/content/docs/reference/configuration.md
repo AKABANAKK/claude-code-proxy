@@ -173,10 +173,11 @@ tokens with the [Claude accounts commands](/reference/command-reference/#claude-
 | --- | --- | --- | --- |
 | `CCP_ANTHROPIC_BASE_URL` | none | `https://api.anthropic.com` | Changes the Anthropic upstream. |
 | `CCP_ANTHROPIC_SWITCH_THRESHOLD` | `anthropic.switchThreshold` | `0.98` | Switches accounts when any watched usage window reaches this fraction. |
-| `CCP_ANTHROPIC_ACTIVE_ACCOUNT` | none | First registered account | Starting point in registration order when priority and remaining allowance tie. Unknown names fall back to the first account. |
+| `CCP_ANTHROPIC_ACTIVE_ACCOUNT` | none | First registered account | Starting point in registration order when priority and weekly usage tie. Unknown names fall back to the first account. |
 
 The threshold accepts fractions in `(0, 1]`, or percentages greater than `1`
-through `100`: `0.98` and `98` both mean 98%. Invalid values fall through to the
+through `100`. `0.98` and `98` both mean 98%. Higher settings use the 98% ceiling.
+Invalid values fall through to the
 next source in the precedence order. Upstream utilization headers are always
 read as fractions, including values above `1.0`.
 
@@ -190,15 +191,15 @@ or for 15 minutes if that time is unavailable. HTTP 429 also blocks the account
 for the integer `retry-after` seconds, or 15 minutes when missing or invalid.
 When several blocks apply, the latest recovery time wins.
 
-For each Claude request, available accounts are ranked by priority descending,
-then by remaining allowance ascending. Remaining allowance is the lowest
-remaining percentage across the observed weekly windows whose reset has not
-passed. A single current window is enough. Accounts with no current observations
-rank last among accounts of the same priority. Ties start with the current
-account and continue in registration order with wraparound. A preferred account
-becomes selectable again as soon as its block expires.
-If every valid account is blocked, the proxy
-tries the account with the earliest recovery time. HTTP 429 can trigger a retry
+For each Claude request, the proxy ranks accounts with confirmed capacity by
+priority descending, then by the higher usage of the two current weekly windows
+descending. A tie is resolved by usage in the other window, then registration
+order starting with the current account. One observed window is sufficient.
+Accounts with both usages unknown follow all confirmed candidates, in priority
+order. An exhausted window whose reset time or fallback wait has elapsed needs
+a fresh observation to count toward the usage ranking.
+If every valid account is blocked, the proxy returns HTTP 429 with the earliest
+recovery delay in `Retry-After`. An upstream HTTP 429 can trigger a retry
 with another account, with at most one attempt per account per request; when
 there is no further selection, the last 429 is returned. Other statuses are not
 retried. HTTP 401 removes that account from selection until a successful explicit

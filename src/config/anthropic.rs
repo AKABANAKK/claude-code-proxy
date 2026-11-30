@@ -13,11 +13,12 @@ pub(super) struct AnthropicConfig {
     pub switch_threshold: Option<f64>,
 }
 
+/// A configured threshold may switch earlier, up to the 98% weekly ceiling.
 pub const DEFAULT_ANTHROPIC_SWITCH_THRESHOLD: f64 = 0.98;
 
 fn normalize_switch_threshold(value: f64) -> Option<f64> {
     let ratio = if value > 1.0 { value / 100.0 } else { value };
-    (ratio > 0.0 && ratio <= 1.0).then_some(ratio)
+    (ratio > 0.0 && ratio <= 1.0).then_some(ratio.min(DEFAULT_ANTHROPIC_SWITCH_THRESHOLD))
 }
 
 pub fn anthropic_switch_threshold() -> f64 {
@@ -55,8 +56,9 @@ mod tests {
     fn normalize_switch_threshold_accepts_ratio_and_percent() {
         assert_eq!(normalize_switch_threshold(0.95), Some(0.95));
         assert_eq!(normalize_switch_threshold(95.0), Some(0.95));
-        assert_eq!(normalize_switch_threshold(1.0), Some(1.0));
-        assert_eq!(normalize_switch_threshold(100.0), Some(1.0));
+        for value in [0.98, 0.99, 1.0, 98.0, 99.0, 100.0] {
+            assert_eq!(normalize_switch_threshold(value), Some(0.98));
+        }
     }
 
     #[test]

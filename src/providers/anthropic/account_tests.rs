@@ -645,6 +645,44 @@ async fn relay_tries_each_account_once_with_zero_retry_after() {
 }
 
 #[tokio::test]
+async fn relay_returns_local_429_when_every_weekly_allowance_is_at_the_ceiling() {
+    let (requests, mut responses) = relay_through_mock_upstream(
+        Some(two_account_pool()),
+        vec![
+            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nanthropic-ratelimit-unified-7d-utilization: 0.98\r\nanthropic-ratelimit-unified-7d-reset: 4102444800\r\n\r\n{}",
+            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nanthropic-ratelimit-unified-7d_oi-utilization: 1\r\nanthropic-ratelimit-unified-7d_oi-reset: 4102444900\r\n\r\n{}",
+        ],
+        3,
+    )
+    .await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        response_statuses(&responses),
+        [
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::TOO_MANY_REQUESTS
+        ]
+    );
+    let limited = responses.pop().unwrap();
+    assert!(
+        limited.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > 0
+    );
+    let body = axum::body::to_bytes(limited.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"]["type"],
+        "rate_limit_error"
+    );
+}
+
+#[tokio::test]
 async fn relay_falls_back_to_original_authorization_when_all_accounts_are_invalid() {
     let (requests, responses) = relay_through_mock_upstream(
         Some(two_account_pool()),
