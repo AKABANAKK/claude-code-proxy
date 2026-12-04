@@ -1027,6 +1027,13 @@ async fn cursor_proxy_http_path_reaches_mock_cursor_upstream() {
         axum::serve(upstream_listener, upstream_app).await.unwrap();
     });
 
+    // `serve_listener` initializes every provider from the configuration
+    // directory, so the proxy starts on an empty one instead of the user's.
+    let config_dir = tempfile::tempdir().unwrap();
+    unsafe {
+        std::env::set_var("CCP_CONFIG_DIR", config_dir.path());
+    }
+
     let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = proxy_listener.local_addr().unwrap();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
@@ -1090,6 +1097,7 @@ async fn cursor_proxy_http_path_reaches_mock_cursor_upstream() {
         std::env::remove_var("CCP_CURSOR_BASE_URL");
         std::env::remove_var("CCP_CURSOR_AUTH_TOKEN");
         std::env::remove_var("CCP_CURSOR_CLIENT_VERSION");
+        std::env::remove_var("CCP_CONFIG_DIR");
     }
 }
 
