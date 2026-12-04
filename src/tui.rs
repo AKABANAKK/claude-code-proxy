@@ -1519,6 +1519,7 @@ fn render_request_detail(
     frame.render_widget(
         Paragraph::new(lines)
             .style(Style::default().bg(PANEL_BG))
+            .wrap(Wrap { trim: false })
             .block(panel("Request detail", true)),
         area,
     );
@@ -2566,14 +2567,19 @@ mod tests {
         );
         monitor.provider_selected(
             "request-1",
-            "codex",
-            "gpt-5.6-sol",
+            "anthropic",
+            "claude-fable-5-2",
             Some("high".to_string()),
         );
-        monitor.request_failed("request-1", Some(502), "upstream unavailable");
+        monitor.request_failed("request-1", Some(429),
+            "account=test · rate_limit_error · upstream 429 · attempts=6 · Error · Retry-After 60 · request-id req_test_abcdefghijklmnop");
         let state: MonitorSnapshot = monitor.snapshot().into();
 
-        let detail = draw(120, 20, |frame| {
+        let recent = draw(210, 8, |frame| {
+            render_recent(frame, frame.area(), &state.recent, 0, true)
+        });
+        assert!(buffer_text(&recent).contains("account=test · rate_limit_error"));
+        let detail = draw(72, 24, |frame| {
             render_request_detail(frame, frame.area(), &state, 0)
         });
         let detail_text = buffer_text(&detail);
@@ -2582,7 +2588,7 @@ mod tests {
         assert!(detail_text.contains("request-1"), "{detail_text}");
         assert!(detail_text.contains("sess-1"), "{detail_text}");
         assert!(
-            detail_text.contains("upstream unavailable"),
+            detail_text.contains("req_test_abcdefghijklmnop"),
             "{detail_text}"
         );
     }

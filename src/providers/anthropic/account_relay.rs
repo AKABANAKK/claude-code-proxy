@@ -23,7 +23,7 @@ use crate::traffic::TrafficCapture;
 
 const USAGE_PROBE_MODEL: &str = "claude-fable-5-1";
 const USAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-pub(super) const USAGE_PROBE_CONCURRENCY: usize = 3;
+const STARTUP_PROBE_CONCURRENCY: usize = 3;
 
 #[derive(PartialEq, Eq)]
 struct RefreshStamp {
@@ -169,7 +169,7 @@ impl AccountRelay {
                 let response = probe_account(base_url, &selection.account.token).await;
                 (selection, response, started.elapsed(), previous)
             })
-            .buffer_unordered(USAGE_PROBE_CONCURRENCY);
+            .buffer_unordered(STARTUP_PROBE_CONCURRENCY);
         let mut failures = 0;
         while let Some((selection, response, elapsed, previous)) = probes.next().await {
             let mut fields = serde_json::Map::from_iter([
@@ -464,7 +464,12 @@ impl AccountRelay {
             rejected = Some(upstream);
         };
         match (rejected, retry_at) {
-            (Some(upstream), _) => Ok(upstream),
+            (Some(mut upstream), _) => {
+                upstream.extensions_mut().insert(super::UpstreamRateLimit {
+                    attempted_accounts: tried_accounts,
+                });
+                Ok(upstream)
+            }
             (None, Some(until)) => {
                 let mut response = json_error(
                     StatusCode::TOO_MANY_REQUESTS,
@@ -708,7 +713,7 @@ fn selection_fields(
     now: u64,
 ) -> Option<serde_json::Map<String, Value>> {
     let previous_account = match &selection.account_use {
-        AccountUse::Continued => return None,
+        AccountUse::Continued | AccountUse::UsageProbe => return None,
         AccountUse::First => None,
         AccountUse::Switched { previous } => Some(previous.as_str()),
     };

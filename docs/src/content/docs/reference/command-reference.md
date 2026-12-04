@@ -153,9 +153,9 @@ an empty `list`, exit with status 0. Empty names or tokens, duplicate names, and
 removing an unknown name exit with status 2.
 
 `update` fetches usage for every registered account, saves the results, and prints
-the updated list in account selection order. It uses the same one-token model request
-as the startup checks, with up to three requests in parallel and a ten-second
-timeout per account.
+the updated list in account selection order. It sends the one-token model request
+to one account at a time in registration order. The next probe starts after the
+previous response finishes or fails. Each account has a ten-second timeout.
 Successful usage responses confirm absent windows; failed or partial rejected
 responses retain unobserved windows. Connection failures, server
 errors, and responses without usage headers keep the previous usage; 401 and 429

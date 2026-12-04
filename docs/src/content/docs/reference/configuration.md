@@ -189,8 +189,11 @@ threshold in either window blocks the account. Explicit usage refreshes replace 
 set when usage headers are returned, without restoring omitted limits from an
 older snapshot.
 An account at or above the threshold is blocked until the reported reset time,
-or for 15 minutes if that time is unavailable. HTTP 429 also blocks the account
-for the integer `retry-after` seconds, or 15 minutes when missing or invalid.
+or for 15 minutes if that time is unavailable. On HTTP 429, a valid `Retry-After`
+sets a retry deadline for that account, in seconds or as an HTTP date. A startup
+or explicit account usage probe uses a 15-minute fallback when that header is
+missing or invalid. During a normal request, a 429 without a retry deadline or
+an exhausted weekly window excludes the account only for that request.
 When several blocks apply, the latest recovery time wins.
 
 For each Claude request, the proxy ranks accounts with confirmed capacity by
@@ -201,10 +204,10 @@ Accounts with both usages unknown follow all confirmed candidates, in priority
 order. An exhausted window whose reset time or fallback wait has elapsed needs
 a fresh observation to count toward the usage ranking.
 If every valid account is blocked, the proxy returns HTTP 429 with the earliest
-recovery delay in `Retry-After`. An upstream HTTP 429 can trigger a retry
-with another account, with at most one attempt per account per request; when
-there is no further selection, the last 429 is returned. Other statuses are not
-retried. HTTP 401 removes that account from selection until a successful explicit
+recovery delay in `Retry-After`. An upstream HTTP 429 triggers a retry with the
+next available account. Each account is tried at most once per request. If all
+candidates reject the request, the proxy returns the last upstream 429. It returns
+other statuses immediately. HTTP 401 removes that account from selection until a successful explicit
 usage refresh or a restart.
 If none remain valid, subsequent requests forward Claude Code's original login.
 

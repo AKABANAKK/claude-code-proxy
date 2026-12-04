@@ -1274,20 +1274,29 @@ async fn update_against_mock(
         .env("TZ", "UTC");
     let output = tokio::task::spawn_blocking(move || command.output().unwrap());
     let mock = async {
-        let mut checked = std::collections::HashSet::new();
-        for _ in responses {
+        for (name, response) in responses {
             let (mut stream, _) = upstream.accept().await.unwrap();
             let (headers, body) = read_probe_request(&mut stream).await;
             assert!(headers.starts_with("POST /v1/messages?beta=true HTTP/1.1"));
             assert_eq!(body["max_tokens"], 1);
             assert_eq!(body["stream"], false);
-            let (name, response) = responses
-                .iter()
-                .find(|(name, _)| headers.contains(&format!("Bearer test-token-{name}\r\n")))
-                .unwrap();
-            assert!(checked.insert(*name), "account probed more than once");
+            assert!(
+                headers.contains(&format!("Bearer test-token-{name}\r\n")),
+                "expected the next probe to use {name} in registration order"
+            );
             if let Some(response) = response {
-                stream.write_all(response.as_bytes()).await.unwrap();
+                let header_end = response.find("\r\n\r\n").unwrap() + 4;
+                let (head, body) = response.as_bytes().split_at(header_end);
+                stream.write_all(head).await.unwrap();
+                if !body.is_empty() {
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(150), upstream.accept())
+                            .await
+                            .is_err(),
+                        "another probe started before the response for {name} finished"
+                    );
+                    stream.write_all(body).await.unwrap();
+                }
             }
         }
     };
@@ -1419,6 +1428,206 @@ async fn update_releases_cached_blocks_in_a_running_proxy_without_restart() {
         "the next request must use the recovered account without restarting the proxy"
     );
     assert_eq!(status, 200);
+}
+
+#[tokio::test]
+async fn headerless_429_fails_over_without_stopping_other_sessions() {
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    let names = ["a", "b", "c", "d", "e", "f", "weekly", "fable"];
+    let config = TempDir::new().unwrap();
+    register_probe_fixture(&config, &names);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, attempts) = std::sync::mpsc::channel();
+    let mock = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (headers, body) = read_probe_request(&mut stream).await;
+            let account = names
+                .iter()
+                .copied()
+                .find(|name| headers.contains(&format!("Bearer test-token-{name}\r\n")))
+                .expect("request uses a registered test account");
+            let response = if body["max_tokens"] == 1 {
+                match account {
+                    "weekly" => {
+                        "HTTP/1.1 200 OK\r\nanthropic-ratelimit-unified-7d-utilization: 1\r\nanthropic-ratelimit-unified-7d-reset: 4102444800\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"
+                    }
+                    "fable" => {
+                        "HTTP/1.1 200 OK\r\nanthropic-ratelimit-unified-7d_oi-utilization: 1\r\nanthropic-ratelimit-unified-7d_oi-reset: 4102444800\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"
+                    }
+                    _ => MOCK_UPDATED_USAGE,
+                }
+            } else {
+                sent.send(account).unwrap();
+                if body["messages"][0]["content"] == "limited" {
+                    "HTTP/1.1 429 Too Many Requests\r\nrequest-id: test-upstream\r\ncontent-type: application/json\r\ncontent-length: 19\r\nconnection: close\r\n\r\n{\"error\":\"limited\"}"
+                } else {
+                    MOCK_UPDATED_USAGE
+                }
+            };
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let _proxy = spawn_test_proxy(&config, &base_url, Some("98"));
+    let url = wait_for_messages_url(&config).await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let request = |model: &str, message: &str| {
+        client
+            .post(url.clone())
+            .header("x-claude-code-session-id", uuid::Uuid::new_v4().to_string())
+            .bearer_auth("test-original-token")
+            .json(&serde_json::json!({
+                "model": model, "max_tokens": 16, "messages": [{"role":"user","content":message}]
+            }))
+    };
+
+    let rejected = request("claude-fable-5-2", "limited").send().await.unwrap();
+    assert_eq!(rejected.status(), 429);
+    assert_eq!(rejected.headers()["request-id"], "test-upstream");
+    assert_eq!(rejected.text().await.unwrap(), r#"{"error":"limited"}"#);
+    let mut tried: Vec<_> = attempts.try_iter().collect();
+    let final_account = *tried.last().expect("upstream receives a named attempt");
+    tried.sort_unstable();
+    assert_eq!(tried, names[..6], "each eligible account is tried once");
+    let snapshot: serde_json::Value = client
+        .get(url.join("/monitor").unwrap())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshot["snapshot"]["recent"][0]["error"],
+        format!(
+            "account={final_account} · Too Many Requests · upstream 429 · attempts=6 · limited · request-id test-upstream"
+        )
+    );
+
+    for model in ["claude-fable-5-2", "claude-opus-5-5"] {
+        let independent = request(model, "independent").send().await.unwrap();
+        assert_eq!(
+            independent.status(),
+            200,
+            "a new {model} session can connect"
+        );
+        let tried: Vec<_> = attempts.try_iter().collect();
+        assert_eq!(tried.len(), 1);
+        assert!(names[..6].contains(&tried[0]));
+    }
+    mock.abort();
+}
+
+#[tokio::test]
+async fn monitor_reports_upstream_429_details_and_preserves_the_wire_response() {
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    const BODY: &str = r#"{"type":"error","error":{"type":"rate_limit_error","message":"Error"},"request_id":"req_from_body"}"#;
+    let config = TempDir::new().unwrap();
+    register_probe_fixture(&config, &["first"]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let mock = tokio::spawn(async move {
+        let (mut probe, _) = listener.accept().await.unwrap();
+        read_probe_request(&mut probe).await;
+        probe
+            .write_all(MOCK_UPDATED_USAGE.as_bytes())
+            .await
+            .unwrap();
+        for headers in [
+            "",
+            concat!(
+                "request-id: req_from_header\r\nretry-after: 60\r\n",
+                "anthropic-ratelimit-unified-representative-claim: seven_day\r\n",
+                "set-cookie: unrelated=test\r\n"
+            ),
+        ] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_probe_request(&mut stream).await;
+            let response = format!(
+                "HTTP/1.1 429 Too Many Requests\r\n{headers}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{BODY}",
+                BODY.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let _proxy = spawn_test_proxy(&config, &base_url, Some("98"));
+    let url = wait_for_messages_url(&config).await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let request = || {
+        client.post(url.clone()).json(&serde_json::json!({
+            "model":"claude-fable-5-2","max_tokens":16,"messages":[{"role":"user","content":"test"}]
+        }))
+    };
+    let monitor = || client.get(url.join("/monitor").unwrap()).send();
+
+    for (expected, expected_headers) in [
+        (
+            "account=first · rate_limit_error · upstream 429 · attempts=1 · Error · request-id req_from_body",
+            serde_json::json!({}),
+        ),
+        (
+            "account=first · rate_limit_error · upstream 429 · attempts=1 · Error · Retry-After 60 · representative-claim seven_day · request-id req_from_header",
+            serde_json::json!({"request-id":"req_from_header","retry-after":"60","anthropic-ratelimit-unified-representative-claim":"seven_day"}),
+        ),
+    ] {
+        let response = request().send().await.unwrap();
+        assert_eq!(response.status(), 429);
+        if let Some(id) = expected_headers["request-id"].as_str() {
+            assert_eq!(response.headers()["request-id"], id);
+            assert_eq!(response.headers()["retry-after"], "60");
+        }
+        assert_eq!(response.text().await.unwrap(), BODY);
+        let snapshot = monitor()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        let row = &snapshot["snapshot"]["recent"][0];
+        assert_eq!(row["error"], expected);
+        let suffix = format!("-{}.json", row["request_id"].as_str().unwrap());
+        let file = std::fs::read_dir(config.path().join("claude-code-proxy/errors"))
+            .unwrap()
+            .flatten()
+            .find(|entry| entry.file_name().to_string_lossy().ends_with(&suffix))
+            .unwrap();
+        let capture: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(file.path()).unwrap()).unwrap();
+        assert_eq!(capture["response"]["headers"], expected_headers);
+        assert_eq!(capture["account"], "first");
+        assert_eq!(capture["attemptCount"], 1);
+        assert_eq!(capture["attemptedAccounts"], serde_json::json!(["first"]));
+        assert_eq!(capture["response"]["json"]["request_id"], "req_from_body");
+    }
+
+    let local = request().send().await.unwrap();
+    assert_eq!(local.status(), 429);
+    let snapshot = monitor()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert!(
+        snapshot["snapshot"]["recent"][0]["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("All registered Claude accounts are currently unavailable")
+    );
+    mock.await.unwrap();
 }
 
 #[tokio::test]
