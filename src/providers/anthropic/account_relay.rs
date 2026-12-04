@@ -464,7 +464,12 @@ impl AccountRelay {
             rejected = Some(upstream);
         };
         match (rejected, retry_at) {
-            (Some(upstream), _) => Ok(upstream),
+            (Some(mut upstream), _) => {
+                upstream.extensions_mut().insert(super::UpstreamRateLimit {
+                    attempted_accounts: tried_accounts,
+                });
+                Ok(upstream)
+            }
             (None, Some(until)) => {
                 let mut response = json_error(
                     StatusCode::TOO_MANY_REQUESTS,

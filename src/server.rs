@@ -9,6 +9,7 @@ use crate::{
     },
     project,
     provider::RequestContext,
+    providers::anthropic::UpstreamRateLimit,
     providers::codex::{
         chat_completions::{ChatCompletionsBackend, request::translate_request},
         images::{
@@ -2035,6 +2036,7 @@ async fn record_failed_response(
 
     let status = response.status();
     let (parts, body) = response.into_parts();
+    let upstream_rate_limit = parts.extensions.get::<UpstreamRateLimit>();
     let bytes = match body.collect().await {
         Ok(collected) => collected.to_bytes(),
         Err(err) => {
@@ -2053,14 +2055,25 @@ async fn record_failed_response(
                     ("bodyReadError".to_string(), json!(err.to_string())),
                 ])),
             );
-            return (Response::from_parts(parts, Body::empty()), None);
+            let details = upstream_rate_limit.map(|limit| FailedResponseDetails {
+                message: upstream_rate_limit_message(
+                    limit,
+                    &json!({"text": format!("response body read failed: {err}")}),
+                    &parts.headers,
+                ),
+            });
+            return (Response::from_parts(parts, Body::empty()), details);
         }
     };
 
     let response_body = response_body_value(&bytes);
-    let message = error_message_from_response(&response_body)
-        .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
-    let document = json!({
+    let message = if let Some(limit) = upstream_rate_limit {
+        upstream_rate_limit_message(limit, &response_body, &parts.headers)
+    } else {
+        error_message_from_response(&response_body)
+            .unwrap_or_else(|| format!("HTTP {}", status.as_u16()))
+    };
+    let mut document = json!({
         "reqId": ctx.req_id,
         "provider": ctx.provider,
         "model": ctx.model,
@@ -2070,6 +2083,23 @@ async fn record_failed_response(
         "message": message,
         "response": response_body,
     });
+    if let Some(limit) = upstream_rate_limit {
+        document["account"] = json!(limit.account());
+        document["attemptedAccounts"] = json!(limit.attempted_accounts);
+        document["attemptCount"] = json!(limit.attempt_count());
+        let headers: Map<String, Value> = parts
+            .headers
+            .iter()
+            .filter(|(name, _)| {
+                matches!(name.as_str(), "retry-after" | "request-id" | "x-request-id")
+                    || name.as_str().starts_with("anthropic-ratelimit-")
+            })
+            .filter_map(|(name, value)| {
+                Some((name.as_str().to_owned(), json!(value.to_str().ok()?)))
+            })
+            .collect();
+        document["response"]["headers"] = Value::Object(headers);
+    }
     let error_file = write_error_capture(ctx.req_id, &redact_error_value(document));
 
     let mut fields = serde_json::Map::from_iter([
@@ -2084,6 +2114,10 @@ async fn record_failed_response(
         ),
         ("message".to_string(), json!(message)),
     ]);
+    if let Some(limit) = upstream_rate_limit {
+        fields.insert("account".into(), json!(limit.account()));
+        fields.insert("attemptCount".into(), json!(limit.attempt_count()));
+    }
     if let Some(path) = error_file.as_ref() {
         fields.insert("errorFile".to_string(), json!(path.display().to_string()));
     }
@@ -2116,6 +2150,48 @@ fn error_message_from_response(response_body: &Value) -> Option<String> {
                 .filter(|text| !text.is_empty())
         })
         .map(std::string::ToString::to_string)
+}
+
+fn upstream_rate_limit_message(
+    limit: &UpstreamRateLimit,
+    response_body: &Value,
+    headers: &http::HeaderMap,
+) -> String {
+    let body = &response_body["json"];
+    let error_type = body["error"]["type"].as_str().filter(|s| !s.is_empty());
+    let mut details = vec![
+        limit.account().map_or_else(
+            || "caller credentials".to_owned(),
+            |name| format!("account={name}"),
+        ),
+        error_type.unwrap_or("Too Many Requests").to_owned(),
+        format!("upstream 429 · attempts={}", limit.attempt_count()),
+    ];
+    if let Some(message) = error_message_from_response(response_body)
+        .or_else(|| body["error"].as_str().map(str::to_owned))
+        .filter(|s| !s.trim().is_empty())
+    {
+        details.push(message);
+    }
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty())
+    };
+    if let Some(delay) = header("retry-after") {
+        details.push(format!("Retry-After {delay}"));
+    }
+    if let Some(claim) = header("anthropic-ratelimit-unified-representative-claim") {
+        details.push(format!("representative-claim {claim}"));
+    }
+    if let Some(id) = header(REQUEST_ID_HEADER)
+        .or_else(|| body["request_id"].as_str())
+        .or_else(|| header("x-request-id"))
+    {
+        details.push(format!("request-id {id}"));
+    }
+    details.join(" · ")
 }
 
 fn write_error_capture(req_id: &str, document: &Value) -> Option<PathBuf> {

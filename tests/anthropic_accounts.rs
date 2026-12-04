@@ -1484,8 +1484,23 @@ async fn headerless_429_fails_over_without_stopping_other_sessions() {
     assert_eq!(rejected.headers()["request-id"], "test-upstream");
     assert_eq!(rejected.text().await.unwrap(), r#"{"error":"limited"}"#);
     let mut tried: Vec<_> = attempts.try_iter().collect();
+    let final_account = *tried.last().expect("upstream receives a named attempt");
     tried.sort_unstable();
     assert_eq!(tried, names[..6], "each eligible account is tried once");
+    let snapshot: serde_json::Value = client
+        .get(url.join("/monitor").unwrap())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshot["snapshot"]["recent"][0]["error"],
+        format!(
+            "account={final_account} · Too Many Requests · upstream 429 · attempts=6 · limited · request-id test-upstream"
+        )
+    );
 
     for model in ["claude-fable-5-2", "claude-opus-5-5"] {
         let independent = request(model, "independent").send().await.unwrap();
@@ -1499,6 +1514,111 @@ async fn headerless_429_fails_over_without_stopping_other_sessions() {
         assert!(names[..6].contains(&tried[0]));
     }
     mock.abort();
+}
+
+#[tokio::test]
+async fn monitor_reports_upstream_429_details_and_preserves_the_wire_response() {
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    const BODY: &str = r#"{"type":"error","error":{"type":"rate_limit_error","message":"Error"},"request_id":"req_from_body"}"#;
+    let config = TempDir::new().unwrap();
+    register_probe_fixture(&config, &["first"]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let mock = tokio::spawn(async move {
+        let (mut probe, _) = listener.accept().await.unwrap();
+        read_probe_request(&mut probe).await;
+        probe
+            .write_all(MOCK_UPDATED_USAGE.as_bytes())
+            .await
+            .unwrap();
+        for headers in [
+            "",
+            concat!(
+                "request-id: req_from_header\r\nretry-after: 60\r\n",
+                "anthropic-ratelimit-unified-representative-claim: seven_day\r\n",
+                "set-cookie: unrelated=test\r\n"
+            ),
+        ] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_probe_request(&mut stream).await;
+            let response = format!(
+                "HTTP/1.1 429 Too Many Requests\r\n{headers}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{BODY}",
+                BODY.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let _proxy = spawn_test_proxy(&config, &base_url, Some("98"));
+    let url = wait_for_messages_url(&config).await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let request = || {
+        client.post(url.clone()).json(&serde_json::json!({
+            "model":"claude-fable-5-2","max_tokens":16,"messages":[{"role":"user","content":"test"}]
+        }))
+    };
+    let monitor = || client.get(url.join("/monitor").unwrap()).send();
+
+    for (expected, expected_headers) in [
+        (
+            "account=first · rate_limit_error · upstream 429 · attempts=1 · Error · request-id req_from_body",
+            serde_json::json!({}),
+        ),
+        (
+            "account=first · rate_limit_error · upstream 429 · attempts=1 · Error · Retry-After 60 · representative-claim seven_day · request-id req_from_header",
+            serde_json::json!({"request-id":"req_from_header","retry-after":"60","anthropic-ratelimit-unified-representative-claim":"seven_day"}),
+        ),
+    ] {
+        let response = request().send().await.unwrap();
+        assert_eq!(response.status(), 429);
+        if let Some(id) = expected_headers["request-id"].as_str() {
+            assert_eq!(response.headers()["request-id"], id);
+            assert_eq!(response.headers()["retry-after"], "60");
+        }
+        assert_eq!(response.text().await.unwrap(), BODY);
+        let snapshot = monitor()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        let row = &snapshot["snapshot"]["recent"][0];
+        assert_eq!(row["error"], expected);
+        let suffix = format!("-{}.json", row["request_id"].as_str().unwrap());
+        let file = std::fs::read_dir(config.path().join("claude-code-proxy/errors"))
+            .unwrap()
+            .flatten()
+            .find(|entry| entry.file_name().to_string_lossy().ends_with(&suffix))
+            .unwrap();
+        let capture: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(file.path()).unwrap()).unwrap();
+        assert_eq!(capture["response"]["headers"], expected_headers);
+        assert_eq!(capture["account"], "first");
+        assert_eq!(capture["attemptCount"], 1);
+        assert_eq!(capture["attemptedAccounts"], serde_json::json!(["first"]));
+        assert_eq!(capture["response"]["json"]["request_id"], "req_from_body");
+    }
+
+    let local = request().send().await.unwrap();
+    assert_eq!(local.status(), 429);
+    let snapshot = monitor()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert!(
+        snapshot["snapshot"]["recent"][0]["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("All registered Claude accounts are currently unavailable")
+    );
+    mock.await.unwrap();
 }
 
 #[tokio::test]

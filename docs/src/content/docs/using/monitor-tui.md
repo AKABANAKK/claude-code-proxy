@@ -31,6 +31,12 @@ In an attached dashboard, `q` and `Ctrl-C` detach immediately and leave the serv
 - Paths to traffic captures when capture is enabled
 - Configuration overrides and a ready-to-copy Claude Code setup
 
+An Anthropic upstream 429 shows the account that returned the final response,
+the attempt count, and the provider's error type and message. It also includes
+any reported retry delay, representative claim, and upstream request ID. Press
+`Enter` on the request to read the full detail. The corresponding error capture
+includes the attempted accounts in order, the upstream response body, and its rate-limit headers.
+
 ## Keyboard controls
 
 | Key | Action |

@@ -186,6 +186,23 @@ pub struct AnthropicProvider {
     accounts: account_relay::AccountRelay,
 }
 
+/// Marks an upstream 429 so diagnostics can distinguish it from a local pool rejection.
+#[derive(Clone, Default)]
+pub(crate) struct UpstreamRateLimit {
+    pub(crate) attempted_accounts: Vec<String>,
+}
+
+impl UpstreamRateLimit {
+    pub(crate) fn account(&self) -> Option<&str> {
+        self.attempted_accounts.last().map(String::as_str)
+    }
+
+    pub(crate) fn attempt_count(&self) -> usize {
+        // Without a registered account, the caller's credentials were used once.
+        self.attempted_accounts.len().max(1)
+    }
+}
+
 fn new_upstream_client() -> Result<reqwest::Client, reqwest::Error> {
     // Each upstream attempt owns its client so separate requests never share
     // a pooled connection, including concurrent HTTP/2 streams.
@@ -260,8 +277,14 @@ impl AnthropicProvider {
             .await;
 
         match upstream {
-            Ok(upstream) => {
+            Ok(mut upstream) => {
                 let status = upstream.status();
+                let rate_limit = (status == StatusCode::TOO_MANY_REQUESTS).then(|| {
+                    upstream
+                        .extensions_mut()
+                        .remove::<UpstreamRateLimit>()
+                        .unwrap_or_default()
+                });
                 let mut out_headers =
                     axum::http::HeaderMap::with_capacity(upstream.headers().len());
                 for (name, value) in upstream.headers() {
@@ -273,6 +296,9 @@ impl AnthropicProvider {
                 let mut response = Response::new(Body::from_stream(upstream.bytes_stream()));
                 *response.status_mut() = status;
                 *response.headers_mut() = out_headers;
+                if let Some(rate_limit) = rate_limit {
+                    response.extensions_mut().insert(rate_limit);
+                }
                 response
             }
             Err(response) => response,
