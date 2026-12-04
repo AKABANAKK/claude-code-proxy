@@ -1,6 +1,7 @@
 //! Claude subscription usage that the Anthropic API reports in response headers.
 
 use axum::http::HeaderMap;
+use std::time::SystemTime;
 
 const UNIFIED_HEADER_PREFIX: &str = "anthropic-ratelimit-unified-";
 const UTILIZATION_HEADER_SUFFIX: &str = "-utilization";
@@ -34,8 +35,18 @@ pub fn observe(headers: &HeaderMap) -> RateLimitObservation {
             .into_iter()
             .filter_map(|window| window_usage(headers, window))
             .collect(),
-        retry_after_secs: header_number(headers, RETRY_AFTER_HEADER),
+        retry_after_secs: header_text(headers, RETRY_AFTER_HEADER)
+            .and_then(|value| retry_after_seconds(value, SystemTime::now())),
     }
+}
+
+fn retry_after_seconds(value: &str, now: SystemTime) -> Option<u64> {
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(seconds);
+    }
+    let date = httpdate::parse_http_date(value).ok()?;
+    let delay = date.duration_since(now).unwrap_or_default();
+    Some(delay.as_secs() + u64::from(delay.subsec_nanos() > 0))
 }
 
 fn window_usage(headers: &HeaderMap, window: &'static str) -> Option<WindowUsage> {
@@ -173,6 +184,19 @@ mod tests {
 
         assert_eq!(observation.retry_after_secs, Some(RETRY_AFTER_SECS));
         assert!(observation.windows.is_empty());
+    }
+
+    #[test]
+    fn retry_after_dates_wait_until_the_reported_time() {
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1250);
+        assert_eq!(
+            retry_after_seconds("Thu, 01 Jan 1970 00:00:05 GMT", now),
+            Some(4)
+        );
+        assert_eq!(
+            retry_after_seconds("Thu, 01 Jan 1970 00:00:01 GMT", now),
+            Some(0)
+        );
     }
 
     #[test]

@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
-use super::account_usage::{ObservedWindow, now_unix_micros, timestamp, window_revision};
+use super::account_usage::{
+    ObservedWindow, now_unix_micros, saved_retry_deadline, timestamp, window_revision,
+};
 use super::accounts::{AccountPriority, StoredAnthropicAccount};
 use super::ratelimit::{RateLimitObservation, WATCHED_WINDOWS, WindowUsage};
 
@@ -159,6 +161,8 @@ impl AccountState {
 /// How the account chosen for a request relates to the account of the previous request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccountUse {
+    /// A dedicated availability check for this account.
+    UsageProbe,
     /// No request has used an account since the pool was built.
     First,
     Switched {
@@ -289,18 +293,22 @@ impl AccountPool {
             }
         }
         if status == StatusCode::TOO_MANY_REQUESTS {
-            let until_unix_secs = now_unix_secs.saturating_add(
-                observation
-                    .retry_after_secs
-                    .unwrap_or(BLOCK_WITHOUT_RESET_HEADER_SECS),
-            );
-            state.block_retry_until(until_unix_secs);
-            state.block_status_at_micros = Some(revision);
-            events.push(PoolEvent::Blocked {
-                account: account.clone(),
-                reason: BlockReason::TooManyRequests,
-                until_unix_secs,
+            // A relay rejection excludes this account from the current request.
+            // Only the dedicated account probe supplies a default retry deadline.
+            let delay = observation.retry_after_secs.or_else(|| {
+                (selection.account_use == AccountUse::UsageProbe)
+                    .then_some(BLOCK_WITHOUT_RESET_HEADER_SECS)
             });
+            if let Some(delay) = delay {
+                let until_unix_secs = now_unix_secs.saturating_add(delay);
+                state.block_retry_until(until_unix_secs);
+                state.block_status_at_micros = Some(revision);
+                events.push(PoolEvent::Blocked {
+                    account: account.clone(),
+                    reason: BlockReason::TooManyRequests,
+                    until_unix_secs,
+                });
+            }
         }
         state.recompute_block(threshold);
         events
@@ -386,10 +394,7 @@ impl AccountPool {
         {
             state.invalid = status == StatusCode::UNAUTHORIZED;
             state.retry_until = if status == StatusCode::TOO_MANY_REQUESTS {
-                snapshot["retryAfterUntilUnixSecs"]
-                    .as_u64()
-                    .or_else(|| snapshot["blockedUntilUnixSecs"].as_u64())
-                    .or_else(|| Some(revision / 1_000_000 + BLOCK_WITHOUT_RESET_HEADER_SECS))
+                saved_retry_deadline(snapshot).or(state.retry_until)
             } else {
                 None
             };
@@ -452,7 +457,7 @@ impl AccountPool {
             .map(|(index, state)| Selection {
                 index,
                 account: state.account.clone(),
-                account_use: AccountUse::Continued,
+                account_use: AccountUse::UsageProbe,
             })
             .collect()
     }
@@ -489,12 +494,7 @@ impl AccountPool {
         now: u64,
     ) {
         let state = &mut self.accounts[selection.index];
-        let saved_retry = previous["retryAfterUntilUnixSecs"].as_u64().or_else(|| {
-            (previous["lastResponseStatus"].as_u64() == Some(429))
-                .then(|| previous["blockedUntilUnixSecs"].as_u64())
-                .flatten()
-        });
-        if let Some(until) = saved_retry.filter(|until| *until > now) {
+        if let Some(until) = saved_retry_deadline(previous).filter(|until| *until > now) {
             state.block_retry_until(until);
         }
         if let Some(revision) = previous["blockStatusAtUnixMicros"]
@@ -1323,13 +1323,14 @@ mod tests {
     }
 
     #[test]
-    fn too_many_requests_without_retry_after_blocks_for_default_period() {
+    fn rate_limited_account_probe_without_retry_after_blocks_for_default_period() {
         let mut pool = pool_of(&["first", "second"], None);
-
-        let events = answer(
-            &mut pool,
+        let target = pool.observation_targets().remove(0);
+        let events = pool.observe(
+            &target,
             StatusCode::TOO_MANY_REQUESTS,
             &RateLimitObservation::default(),
+            NOW_UNIX_SECS,
         );
 
         assert_eq!(
@@ -1339,6 +1340,40 @@ mod tests {
                 reason: BlockReason::TooManyRequests,
                 until_unix_secs: NOW_UNIX_SECS + BLOCK_WITHOUT_RESET_HEADER_SECS,
             }]
+        );
+    }
+
+    #[test]
+    fn relay_429_snapshot_does_not_create_a_retry_deadline_on_reload() {
+        let mut pool = pool_of(&["first"], None);
+        let selection = pool.select(NOW_UNIX_SECS, &[]).unwrap();
+        let events = pool.observe(
+            &selection,
+            StatusCode::TOO_MANY_REQUESTS,
+            &usage(WEEKLY_WINDOW, 0.25, Some(LATE_RECOVERY_UNIX_SECS)),
+            NOW_UNIX_SECS,
+        );
+        assert!(events.is_empty());
+        let snapshot = pool.usage_snapshot(&selection, NOW_UNIX_SECS);
+        assert_eq!(snapshot["lastResponseStatus"], 429);
+        assert_eq!(snapshot["eligible"], true);
+        assert!(snapshot["retryAfterUntilUnixSecs"].is_null());
+
+        let mut imported = pool_of(&["first"], None);
+        assert!(imported.apply_usage_refresh(&snapshot, NOW_UNIX_SECS));
+        assert!(imported.active(NOW_UNIX_SECS).is_some());
+
+        let mut legacy = snapshot;
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("retryAfterUntilUnixSecs");
+        legacy["blockedUntilUnixSecs"] = json!(NOW_UNIX_SECS + RETRY_AFTER_SECS);
+        let mut imported = pool_of(&["first"], None);
+        assert!(imported.apply_usage_refresh(&legacy, NOW_UNIX_SECS));
+        assert_eq!(
+            imported.next_recovery(NOW_UNIX_SECS),
+            Some(NOW_UNIX_SECS + RETRY_AFTER_SECS)
         );
     }
 
@@ -1371,7 +1406,10 @@ mod tests {
         answer(
             &mut pool,
             StatusCode::TOO_MANY_REQUESTS,
-            &RateLimitObservation::default(),
+            &RateLimitObservation {
+                retry_after_secs: Some(RETRY_AFTER_SECS),
+                ..Default::default()
+            },
         );
 
         assert_eq!(
@@ -1433,7 +1471,9 @@ mod tests {
             &RateLimitObservation::default(),
             NOW_UNIX_SECS,
         );
-        let switched = pool.select(NOW_UNIX_SECS, &[]).unwrap();
+        let switched = pool
+            .select(NOW_UNIX_SECS, &[continued.account.name])
+            .unwrap();
 
         assert_eq!(first_use.account_use, AccountUse::First);
         assert_eq!(continued.account_use, AccountUse::Continued);
@@ -1613,7 +1653,9 @@ mod tests {
             &RateLimitObservation::default(),
             NOW_UNIX_SECS,
         );
-        let second = pool.select(NOW_UNIX_SECS, &[]).unwrap();
+        let second = pool
+            .select(NOW_UNIX_SECS, std::slice::from_ref(&first.account.name))
+            .unwrap();
         assert_eq!(second.account.name, "second");
         pool.observe(
             &first,

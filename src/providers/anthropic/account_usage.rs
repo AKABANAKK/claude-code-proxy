@@ -84,6 +84,22 @@ pub(super) fn saved_window_deadline(usage: &Value) -> Option<u64> {
     })
 }
 
+pub(super) fn saved_retry_deadline(snapshot: &Value) -> Option<u64> {
+    // A present but null field records that this account has no retry deadline.
+    if let Some(deadline) = snapshot.get("retryAfterUntilUnixSecs") {
+        return deadline.as_u64();
+    }
+    if snapshot["lastResponseStatus"] != 429 {
+        return None;
+    }
+    // Older snapshots stored only the aggregate deadline.
+    snapshot["blockedUntilUnixSecs"].as_u64().or_else(|| {
+        snapshot["lastResponseAtUnixMicros"]
+            .as_u64()
+            .map(|at| (at / 1_000_000).saturating_add(super::pool::BLOCK_WITHOUT_RESET_HEADER_SECS))
+    })
+}
+
 pub(super) fn decode_snapshot(bytes: &[u8]) -> serde_json::Result<Value> {
     let mut snapshot: Value = serde_json::from_slice(bytes)?;
     let Some(five_hour) = snapshot

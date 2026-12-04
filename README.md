@@ -162,11 +162,13 @@ Set `CCP_ANTHROPIC_SWITCH_THRESHOLD=0.95` (or `95`) to switch earlier.
 When every valid account is waiting, the proxy returns HTTP 429 with
 `Retry-After` set to the earliest recovery.
 
-On HTTP 429, the proxy temporarily blocks the account and retries the same
-request with another account, trying each account at most once. If no further
-account can be selected, it returns the last 429. A 401 invalidates that account
-until a successful explicit usage refresh or restart, and is returned immediately. If all registered accounts are
-invalid, subsequent requests use Claude Code's original login.
+On HTTP 429, the proxy retries the same request with the next available account,
+trying each account at most once. If all candidates reject the request, it returns
+the last upstream 429. Other requests can still use accounts with available weekly
+quota and no active retry deadline. An upstream `Retry-After` sets that account's
+retry deadline. The proxy returns a 401 immediately and marks the account invalid
+until a successful explicit usage refresh or restart. If all registered accounts
+are invalid, subsequent requests use Claude Code's original login.
 
 The selected account, block reason, and retries appear in `proxy.log` as
 `anthropic_account_selected`, `anthropic_account_blocked`,

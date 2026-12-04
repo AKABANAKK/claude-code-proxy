@@ -1422,6 +1422,86 @@ async fn update_releases_cached_blocks_in_a_running_proxy_without_restart() {
 }
 
 #[tokio::test]
+async fn headerless_429_fails_over_without_stopping_other_sessions() {
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    let names = ["a", "b", "c", "d", "e", "f", "weekly", "fable"];
+    let config = TempDir::new().unwrap();
+    register_probe_fixture(&config, &names);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, attempts) = std::sync::mpsc::channel();
+    let mock = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (headers, body) = read_probe_request(&mut stream).await;
+            let account = names
+                .iter()
+                .copied()
+                .find(|name| headers.contains(&format!("Bearer test-token-{name}\r\n")))
+                .expect("request uses a registered test account");
+            let response = if body["max_tokens"] == 1 {
+                match account {
+                    "weekly" => {
+                        "HTTP/1.1 200 OK\r\nanthropic-ratelimit-unified-7d-utilization: 1\r\nanthropic-ratelimit-unified-7d-reset: 4102444800\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"
+                    }
+                    "fable" => {
+                        "HTTP/1.1 200 OK\r\nanthropic-ratelimit-unified-7d_oi-utilization: 1\r\nanthropic-ratelimit-unified-7d_oi-reset: 4102444800\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"
+                    }
+                    _ => MOCK_UPDATED_USAGE,
+                }
+            } else {
+                sent.send(account).unwrap();
+                if body["messages"][0]["content"] == "limited" {
+                    "HTTP/1.1 429 Too Many Requests\r\nrequest-id: test-upstream\r\ncontent-type: application/json\r\ncontent-length: 19\r\nconnection: close\r\n\r\n{\"error\":\"limited\"}"
+                } else {
+                    MOCK_UPDATED_USAGE
+                }
+            };
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let _proxy = spawn_test_proxy(&config, &base_url, Some("98"));
+    let url = wait_for_messages_url(&config).await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let request = |model: &str, message: &str| {
+        client
+            .post(url.clone())
+            .header("x-claude-code-session-id", uuid::Uuid::new_v4().to_string())
+            .bearer_auth("test-original-token")
+            .json(&serde_json::json!({
+                "model": model, "max_tokens": 16, "messages": [{"role":"user","content":message}]
+            }))
+    };
+
+    let rejected = request("claude-fable-5-2", "limited").send().await.unwrap();
+    assert_eq!(rejected.status(), 429);
+    assert_eq!(rejected.headers()["request-id"], "test-upstream");
+    assert_eq!(rejected.text().await.unwrap(), r#"{"error":"limited"}"#);
+    let mut tried: Vec<_> = attempts.try_iter().collect();
+    tried.sort_unstable();
+    assert_eq!(tried, names[..6], "each eligible account is tried once");
+
+    for model in ["claude-fable-5-2", "claude-opus-5-5"] {
+        let independent = request(model, "independent").send().await.unwrap();
+        assert_eq!(
+            independent.status(),
+            200,
+            "a new {model} session can connect"
+        );
+        let tried: Vec<_> = attempts.try_iter().collect();
+        assert_eq!(tried.len(), 1);
+        assert!(names[..6].contains(&tried[0]));
+    }
+    mock.abort();
+}
+
+#[tokio::test]
 async fn running_proxy_and_list_rank_by_priority_and_highest_weekly_usage() {
     use std::time::Duration;
     use tokio::io::AsyncWriteExt;

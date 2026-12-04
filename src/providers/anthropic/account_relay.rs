@@ -708,7 +708,7 @@ fn selection_fields(
     now: u64,
 ) -> Option<serde_json::Map<String, Value>> {
     let previous_account = match &selection.account_use {
-        AccountUse::Continued => return None,
+        AccountUse::Continued | AccountUse::UsageProbe => return None,
         AccountUse::First => None,
         AccountUse::Switched { previous } => Some(previous.as_str()),
     };
