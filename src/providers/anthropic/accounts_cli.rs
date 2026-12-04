@@ -3,7 +3,6 @@
 use anyhow::Result;
 use axum::http::StatusCode;
 use clap::Subcommand;
-use futures_util::{StreamExt, stream};
 use jiff::{Timestamp, tz::TimeZone};
 use serde_json::Value;
 use std::cmp::{Ordering, Reverse};
@@ -14,7 +13,7 @@ use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 use unicode_width::UnicodeWidthStr;
 
-use super::account_relay::{USAGE_PROBE_CONCURRENCY, probe_account};
+use super::account_relay::probe_account;
 use super::account_usage::{UsageFiles, saved_window_deadline};
 use super::pool::{AccountPool, AccountRank, PoolAccount};
 use super::{accounts, ratelimit};
@@ -441,20 +440,11 @@ async fn update_account_usage(accounts: Vec<accounts::StoredAnthropicAccount>) -
         None,
     );
     let base_url = config::anthropic_base_url();
-    let mut probes = stream::iter(pool.observation_targets())
-        .map(|selection| {
-            let base_url = &base_url;
-            async move {
-                let response = probe_account(base_url, &selection.account.token).await;
-                (selection, response)
-            }
-        })
-        .buffer_unordered(USAGE_PROBE_CONCURRENCY);
     let mut updated = 0;
     let mut refreshes = Vec::new();
-    while let Some((selection, response)) = probes.next().await {
+    for selection in pool.observation_targets() {
         let name = &selection.account.name;
-        let response = match response {
+        let mut response = match probe_account(&base_url, &selection.account.token).await {
             Ok(response) => response,
             Err(err) => {
                 eprintln!("Cannot update usage for {name}: {}", err.without_url());
@@ -463,6 +453,13 @@ async fn update_account_usage(accounts: Vec<accounts::StoredAnthropicAccount>) -
         };
         let status = response.status();
         let observation = ratelimit::observe(response.headers());
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        // Usage comes from the headers. Wait for the body to end or fail before
+        // sending the next probe, even when the upstream flushes headers early.
+        while let Ok(Some(_)) = response.chunk().await {}
         let has_usage = !observation.windows.is_empty();
         let refreshed =
             has_usage && (status.is_success() || status == StatusCode::TOO_MANY_REQUESTS);
@@ -480,10 +477,6 @@ async fn update_account_usage(accounts: Vec<accounts::StoredAnthropicAccount>) -
                 None
             }
         };
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
         pool.observe(&selection, status, &observation, now);
         // An error may report only the unaffected weekly window. It cannot
         // confirm that an omitted, previously exhausted Fable window is gone.

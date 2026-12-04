@@ -1274,20 +1274,29 @@ async fn update_against_mock(
         .env("TZ", "UTC");
     let output = tokio::task::spawn_blocking(move || command.output().unwrap());
     let mock = async {
-        let mut checked = std::collections::HashSet::new();
-        for _ in responses {
+        for (name, response) in responses {
             let (mut stream, _) = upstream.accept().await.unwrap();
             let (headers, body) = read_probe_request(&mut stream).await;
             assert!(headers.starts_with("POST /v1/messages?beta=true HTTP/1.1"));
             assert_eq!(body["max_tokens"], 1);
             assert_eq!(body["stream"], false);
-            let (name, response) = responses
-                .iter()
-                .find(|(name, _)| headers.contains(&format!("Bearer test-token-{name}\r\n")))
-                .unwrap();
-            assert!(checked.insert(*name), "account probed more than once");
+            assert!(
+                headers.contains(&format!("Bearer test-token-{name}\r\n")),
+                "expected the next probe to use {name} in registration order"
+            );
             if let Some(response) = response {
-                stream.write_all(response.as_bytes()).await.unwrap();
+                let header_end = response.find("\r\n\r\n").unwrap() + 4;
+                let (head, body) = response.as_bytes().split_at(header_end);
+                stream.write_all(head).await.unwrap();
+                if !body.is_empty() {
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(150), upstream.accept())
+                            .await
+                            .is_err(),
+                        "another probe started before the response for {name} finished"
+                    );
+                    stream.write_all(body).await.unwrap();
+                }
             }
         }
     };

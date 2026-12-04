@@ -23,7 +23,7 @@ use crate::traffic::TrafficCapture;
 
 const USAGE_PROBE_MODEL: &str = "claude-fable-5-1";
 const USAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-pub(super) const USAGE_PROBE_CONCURRENCY: usize = 3;
+const STARTUP_PROBE_CONCURRENCY: usize = 3;
 
 #[derive(PartialEq, Eq)]
 struct RefreshStamp {
@@ -169,7 +169,7 @@ impl AccountRelay {
                 let response = probe_account(base_url, &selection.account.token).await;
                 (selection, response, started.elapsed(), previous)
             })
-            .buffer_unordered(USAGE_PROBE_CONCURRENCY);
+            .buffer_unordered(STARTUP_PROBE_CONCURRENCY);
         let mut failures = 0;
         while let Some((selection, response, elapsed, previous)) = probes.next().await {
             let mut fields = serde_json::Map::from_iter([
