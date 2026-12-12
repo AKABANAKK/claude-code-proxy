@@ -6,12 +6,13 @@ use claude_code_proxy::{
     paths,
     providers::anthropic::accounts_cli,
     registry::{ANTHROPIC_STYLE_ALIASES, Registry},
-    server::{self, ServerConfig},
+    server::{self, ProxyMode, ServerConfig},
     tui::{self, MonitorExit, MonitorUiConfig},
 };
 use std::io::IsTerminal;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const DEFAULT_CODEX_CLI_PORT: u16 = 18766;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -52,10 +53,10 @@ enum Commands {
         #[arg(long)]
         full: bool,
     },
-    /// Manage Codex authentication
+    /// Manage Codex authentication and CLI integration
     Codex {
         #[command(subcommand)]
-        command: ProviderGroup,
+        command: CodexCommand,
     },
     /// Manage Kimi authentication
     Kimi {
@@ -76,6 +77,25 @@ enum Commands {
     Anthropic {
         #[command(subcommand)]
         command: accounts_cli::Command,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CodexCommand {
+    #[command(flatten)]
+    Provider(ProviderGroup),
+    /// Start the local proxy using just the current Codex login
+    Serve {
+        #[arg(long, default_value_t = DEFAULT_CODEX_CLI_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+        #[arg(long = "no-monitor", action = ArgAction::SetTrue)]
+        no_monitor: bool,
+    },
+    /// Print a local Codex CLI profile to standard output
+    Profile {
+        /// Port used by the Codex CLI listener
+        #[arg(long, default_value_t = DEFAULT_CODEX_CLI_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
     },
 }
 
@@ -106,65 +126,11 @@ fn main() -> Result<()> {
             println!("claude-code-proxy {}", VERSION);
             Ok(())
         }
-        Commands::Serve { port, no_monitor } => {
-            let bind_address = config::bind_address();
-            let effective_port = port.unwrap_or_else(config::port);
-            let registry = Registry::with_default_alias();
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?;
-            match select_serve_mode(std::io::stdout().is_terminal(), no_monitor) {
-                ServeMode::Plain => {
-                    print_server_banner(&bind_address, effective_port, &registry);
-                    runtime
-                        .block_on(run_service(ServerConfig {
-                            bind_address,
-                            port: effective_port,
-                            monitor: Some(MonitorHandle::default()),
-                        }))
-                        .map_err(|err| anyhow::anyhow!(err))
-                }
-                ServeMode::Monitor => {
-                    let _stderr_guard = logging::suppress_stderr();
-                    let monitor = MonitorHandle::default();
-                    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-                    let (shutdown_complete_tx, shutdown_complete_rx) = std::sync::mpsc::channel();
-                    let listener = runtime
-                        .block_on(server::bind_proxy_listener(&bind_address, effective_port))?;
-                    let local_addr = listener.local_addr()?;
-                    let monitor_listen_url =
-                        listen_url(&local_addr.ip().to_string(), local_addr.port());
-                    let server_monitor = monitor.clone();
-                    let server_task = runtime.spawn(async move {
-                        let result =
-                            server::serve_listener(listener, Some(server_monitor), async move {
-                                let _ = shutdown_rx.await;
-                            })
-                            .await;
-                        let _ = shutdown_complete_tx.send(());
-                        result
-                    });
-                    let ui_result = tui::run_monitor(
-                        monitor,
-                        MonitorUiConfig {
-                            listen_url: monitor_listen_url,
-                            port: effective_port,
-                            registry: &registry,
-                            shutdown: Some(shutdown_tx),
-                            shutdown_complete: Some(shutdown_complete_rx),
-                        },
-                    );
-                    if matches!(&ui_result, Ok(MonitorExit::ForceQuit)) {
-                        server_task.abort();
-                        let _ = runtime.block_on(server_task);
-                        logging::exit(130);
-                    }
-                    let server_result = runtime.block_on(server_task)?;
-                    ui_result?;
-                    server_result.map_err(|err| anyhow::anyhow!(err))
-                }
-            }
-        }
+        Commands::Serve { port, no_monitor } => start_proxy(
+            ProxyMode::All,
+            port.unwrap_or_else(config::port),
+            no_monitor,
+        ),
         Commands::Demo => {
             let registry = Registry::with_default_alias();
             tui::run_mock_monitor(config::port(), &registry)
@@ -193,7 +159,13 @@ fn main() -> Result<()> {
             print_models(&Registry::with_default_alias(), full);
             Ok(())
         }
-        Commands::Codex { command } => run_provider_cli("codex", command),
+        Commands::Codex { command } => match command {
+            CodexCommand::Provider(group) => run_provider_cli("codex", group),
+            CodexCommand::Serve { port, no_monitor } => {
+                start_proxy(ProxyMode::CodexOnly, port, no_monitor)
+            }
+            CodexCommand::Profile { port } => print_codex_profile(port),
+        },
         Commands::Kimi { command } => run_provider_cli("kimi", command),
         Commands::Cursor { command } => run_provider_cli("cursor", command),
         Commands::Grok { command } => run_provider_cli("grok", command),
@@ -201,10 +173,119 @@ fn main() -> Result<()> {
     }
 }
 
-async fn run_service(config: ServerConfig) -> Result<()> {
+fn start_proxy(mode: ProxyMode, effective_port: u16, no_monitor: bool) -> Result<()> {
+    let bind_address = match mode {
+        ProxyMode::All => config::bind_address(),
+        ProxyMode::CodexOnly => codex_address()?.to_string(),
+    };
+    let registry = std::sync::Arc::new(mode.registry());
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    match select_serve_mode(std::io::stdout().is_terminal(), no_monitor) {
+        ServeMode::Plain => {
+            print_server_banner(&bind_address, effective_port, &registry, mode);
+            runtime
+                .block_on(run_service(
+                    mode,
+                    registry,
+                    ServerConfig {
+                        bind_address,
+                        port: effective_port,
+                        monitor: Some(MonitorHandle::default()),
+                    },
+                ))
+                .map_err(|err| anyhow::anyhow!(err))
+        }
+        ServeMode::Monitor => {
+            let _stderr_guard = logging::suppress_stderr();
+            let monitor = MonitorHandle::default();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+            let (shutdown_complete_tx, shutdown_complete_rx) = std::sync::mpsc::channel();
+            let listener =
+                runtime.block_on(server::bind_proxy_listener(&bind_address, effective_port))?;
+            let local_addr = listener.local_addr()?;
+            let monitor_listen_url = listen_url(&local_addr.ip().to_string(), local_addr.port());
+            let server_monitor = monitor.clone();
+            let server_registry = registry.clone();
+            let server_task = runtime.spawn(async move {
+                let result = server::serve_proxy(
+                    listener,
+                    Some(server_monitor),
+                    mode,
+                    server_registry,
+                    async move {
+                        let _ = shutdown_rx.await;
+                    },
+                )
+                .await;
+                let _ = shutdown_complete_tx.send(());
+                result
+            });
+            let ui_result = tui::run_monitor(
+                monitor,
+                MonitorUiConfig {
+                    listen_url: monitor_listen_url,
+                    port: effective_port,
+                    registry: &registry,
+                    shutdown: Some(shutdown_tx),
+                    shutdown_complete: Some(shutdown_complete_rx),
+                },
+            );
+            if matches!(&ui_result, Ok(MonitorExit::ForceQuit)) {
+                server_task.abort();
+                let _ = runtime.block_on(server_task);
+                logging::exit(130);
+            }
+            let server_result = runtime.block_on(server_task)?;
+            ui_result?;
+            server_result.map_err(|err| anyhow::anyhow!(err))
+        }
+    }
+}
+
+fn codex_address() -> Result<std::net::IpAddr> {
+    let mut ip = config::bind_address().parse::<std::net::IpAddr>()?;
+    if ip.is_unspecified() {
+        ip = if ip.is_ipv4() {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        } else {
+            std::net::Ipv6Addr::LOCALHOST.into()
+        };
+    }
+    anyhow::ensure!(
+        ip.is_loopback(),
+        "Set CCP_BIND_ADDRESS to a loopback address such as 127.0.0.1 for Codex CLI"
+    );
+    Ok(ip)
+}
+
+fn print_codex_profile(port: u16) -> Result<()> {
+    let addr = std::net::SocketAddr::new(codex_address()?, port);
+    println!(
+        r#"model_provider = "ccp"
+features.standalone_web_search = true
+
+[model_providers.ccp]
+name = "claude-code-proxy"
+base_url = "http://{addr}/v1"
+wire_api = "responses"
+supports_websockets = true
+supports_standalone_web_search = true
+capabilities.remote_compaction = "v2""#
+    );
+    Ok(())
+}
+
+async fn run_service(
+    mode: ProxyMode,
+    registry: std::sync::Arc<Registry>,
+    config: ServerConfig,
+) -> Result<()> {
     let mut signals = ServiceShutdownSignals::new()?;
     let (shutdown, stopped) = tokio::sync::oneshot::channel();
-    let server = server::serve_with_shutdown(config, async {
+    let listener = server::bind_proxy_listener(&config.bind_address, config.port).await?;
+    let server = server::serve_proxy(listener, config.monitor, mode, registry, async {
         let _ = stopped.await;
     });
     tokio::pin!(server);
@@ -375,12 +456,16 @@ fn listen_url(bind_address: &str, port: u16) -> String {
     }
 }
 
-fn print_server_banner(bind_address: &str, port: u16, registry: &Registry) {
+fn print_server_banner(bind_address: &str, port: u16, registry: &Registry, mode: ProxyMode) {
     println!("Proxy listening on {}", listen_url(bind_address, port));
     println!("Logs: {}", paths::log_file().display());
     let cfg = paths::config_dir();
     if cfg.exists() {
         println!("Config: {}", cfg.display());
+    }
+    if mode == ProxyMode::CodexOnly {
+        println!("Codex CLI profile: claude-code-proxy codex profile --port {port}");
+        return;
     }
     print_models(registry, false);
     println!();
@@ -400,6 +485,20 @@ fn alias_names() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_listener_and_profile_share_a_dedicated_default_port() {
+        for command in ["serve", "profile"] {
+            let cli = Cli::try_parse_from(["claude-code-proxy", "codex", command]).unwrap();
+            assert!(matches!(
+                cli.command,
+                Some(Commands::Codex {
+                    command: CodexCommand::Serve { port: 18766, .. }
+                        | CodexCommand::Profile { port: 18766 }
+                })
+            ));
+        }
+    }
 
     #[test]
     fn default_serve_selects_monitor_on_tty() {

@@ -142,12 +142,12 @@ impl CodexWebSocketSocketIdPublisher {
     }
 }
 
-trait WebSocketIo: AsyncRead + AsyncWrite + Unpin + Send {}
+pub(crate) trait WebSocketIo: AsyncRead + AsyncWrite + Unpin + Send {}
 
 impl<T> WebSocketIo for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
 
 type BoxedWebSocketIo = Box<dyn WebSocketIo>;
-type CodexWebSocketStream = WebSocketStream<BoxedWebSocketIo>;
+pub(crate) type CodexWebSocketStream = WebSocketStream<BoxedWebSocketIo>;
 
 pub(super) struct WebSocketProxyConfig {
     matcher: ProxyMatcher,
@@ -2004,7 +2004,7 @@ where
     unreachable!()
 }
 
-async fn connect_with_timeout(
+pub(super) async fn connect_with_timeout(
     websocket_client: &reqwest::Client,
     proxy_config: &WebSocketProxyConfig,
     url: &str,

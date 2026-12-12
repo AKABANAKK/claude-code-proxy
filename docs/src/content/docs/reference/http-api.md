@@ -147,7 +147,7 @@ For Grok, `reasoning.effort` accepts `none`, `low`, `medium`, `high`, `xhigh`, a
 
 Responses include the accepted tool settings. Grok search appears as a `web_search_call`, with sources in URL citation annotations. When a provider reaches its output token limit, the response status is `incomplete` and the reason is `max_output_tokens`.
 
-`store: true` and other unsupported non-null fields return an error. Stored response retrieval, deletion, and WebSocket client connections are not supported.
+`store: true` and other unsupported non-null fields on translated requests return an error. Stored response retrieval and deletion are unsupported.
 
 ### Parallel tool calls
 
@@ -156,6 +156,14 @@ The shared Kimi, Grok, and Cursor ingress accepts boolean `parallel_tool_calls` 
 The setting applies without changing the requested `tool_choice` mode. This includes omitted or `auto` choices, `none`, `required`, and named functions. Internally, an explicit OpenAI setting determines the equivalent Anthropic `tool_choice.disable_parallel_tool_use` value. Anthropic Messages requests can set `disable_parallel_tool_use` directly. Kimi and Grok receive the corresponding upstream `parallel_tool_calls` value, and Cursor's bridged tool loop remains serial between client tool results.
 
 Codex Responses uses native passthrough and forwards `parallel_tool_calls` unchanged. Codex Chat Completions has its own field allowlist and rejects `parallel_tool_calls` because that path does not support function tools.
+
+## `GET /v1/responses` (WebSocket)
+
+Use [the Codex CLI profile](/providers/codex/#use-codex-cli-as-the-client) with `codex serve`, or enable the Responses API on the regular listener. Each CLI connection gets its own Codex WebSocket on the first valid `response.create`. Send one request at a time. Warm-up requests, tool outputs, `previous_response_id`, compaction v2 input and cancellation stay on that connection. The proxy never replays a sent request. If the connection closes, the CLI handles reconnection and history.
+
+## `POST /v1/alpha/search`
+
+The same setting enables Codex CLI standalone search. The proxy uses its configured Codex login, forwards the search payload to the Codex search endpoint and preserves the HTTP status and response body. Both this route and WebSocket upgrades reject requests with an `Origin` header.
 
 ## OpenAI routing, sessions, and errors
 

@@ -42,6 +42,21 @@ impl CodexNativeBackend {
         }
     }
 
+    pub(crate) async fn search(&self, body: &Value, ctx: RequestContext) -> Response {
+        match self.client.post_native_search(body, &ctx).await {
+            Ok(upstream) => passthrough_response(upstream, ctx, self.client.body_idle_timeout_ms()),
+            Err(error) => local_codex_error(error),
+        }
+    }
+
+    pub(crate) async fn connect_socket(
+        &self,
+        ctx: &RequestContext,
+        lite: bool,
+    ) -> Result<super::websocket::CodexWebSocketStream, CodexError> {
+        self.client.connect_native_websocket(ctx, lite).await
+    }
+
     pub async fn handle(&self, mut body: Value, ctx: RequestContext) -> Response {
         let resolved = match shape_native_request(&mut body, config::codex_full_lane()) {
             Ok(resolved) => resolved,
@@ -65,9 +80,9 @@ impl CodexNativeBackend {
     }
 }
 
-struct NativeResolved {
-    model: String,
-    use_responses_lite: bool,
+pub(crate) struct NativeResolved {
+    pub(crate) model: String,
+    pub(crate) use_responses_lite: bool,
     stream: bool,
 }
 
@@ -114,7 +129,10 @@ pub fn validate_native_request_model(body: &Value) -> Result<String, Response> {
 }
 
 #[allow(clippy::result_large_err)]
-fn shape_native_request(body: &mut Value, full_lane: bool) -> Result<NativeResolved, Response> {
+pub(crate) fn shape_native_request(
+    body: &mut Value,
+    full_lane: bool,
+) -> Result<NativeResolved, Response> {
     let requested = validate_native_request_model(body)?;
     let object = body
         .as_object_mut()
@@ -147,7 +165,7 @@ fn shape_native_request(body: &mut Value, full_lane: bool) -> Result<NativeResol
     })
 }
 
-fn resolve_native_model(requested: &str) -> (String, Option<ServiceTier>) {
+pub(crate) fn resolve_native_model(requested: &str) -> (String, Option<ServiceTier>) {
     let (requested, service_tier) = match split_tier_suffix(requested) {
         Some((base, tier)) => (base, Some(tier)),
         None => (requested, None),
@@ -329,7 +347,7 @@ struct NativeBodyState {
     body_idle_timeout_ms: u64,
 }
 
-struct NativeResponseObserver {
+pub(crate) struct NativeResponseObserver {
     ctx: RequestContext,
     is_sse: bool,
     generation_started: bool,
@@ -349,6 +367,27 @@ struct NativeResponseObserver {
 }
 
 impl NativeResponseObserver {
+    pub(crate) fn websocket(ctx: RequestContext) -> Self {
+        Self::new(ctx, true, NativeResponseOutcome::default())
+    }
+
+    pub(crate) fn websocket_event(&mut self, event: Value, bytes: usize) {
+        self.record_event(None, event);
+        if let Some(monitor) = self.ctx.monitor.as_ref() {
+            if !self.generation_started {
+                monitor.generation_started(&self.ctx.req_id);
+                self.generation_started = true;
+            }
+            monitor.stream_progress(
+                &self.ctx.req_id,
+                bytes as u64,
+                1,
+                self.input_tokens,
+                self.output_tokens,
+            );
+        }
+    }
+
     fn new(ctx: RequestContext, is_sse: bool, outcome: NativeResponseOutcome) -> Self {
         Self {
             ctx,
@@ -525,7 +564,7 @@ impl NativeResponseObserver {
         }
     }
 
-    fn finish(&mut self, outcome: &str) {
+    pub(crate) fn finish(&mut self, outcome: &str) {
         if self.finished {
             return;
         }

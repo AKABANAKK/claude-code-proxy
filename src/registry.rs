@@ -104,6 +104,15 @@ impl Registry {
         Self::new(crate::config::alias_provider())
     }
 
+    /// Construct only the Codex backend. Other providers may perform login or
+    /// quota checks on startup, even if they never receive a user request.
+    pub fn codex_only() -> Self {
+        let codex: Arc<dyn Provider> = Arc::new(crate::providers::codex::CodexProvider::new());
+        let mut registry = Self::from_providers(AliasProvider::Codex, [codex]);
+        registry.dynamic_codex = true;
+        registry
+    }
+
     pub fn from_providers(
         alias_provider: AliasProvider,
         providers: impl IntoIterator<Item = Arc<dyn Provider>>,

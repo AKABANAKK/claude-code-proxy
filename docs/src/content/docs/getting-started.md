@@ -26,10 +26,10 @@ Windows archives and binaries for every supported platform are on the [GitHub re
 Use a **ChatGPT Plus or Pro account**, not an OpenAI API account:
 
 ```sh
-claude-code-proxy codex auth login
+codex login
 ```
 
-For SSH or another headless environment, use `claude-code-proxy codex auth device` instead.
+For SSH or another headless environment, use `codex login --device-auth`. To connect Codex CLI directly to the proxy, follow [Use Codex CLI as the client](/providers/codex/#use-codex-cli-as-the-client).
 
 ## 3. Start the proxy
 

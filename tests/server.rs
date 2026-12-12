@@ -1599,19 +1599,25 @@ async fn transcription_route_rejects_non_audio_uploads() {
 #[tokio::test]
 async fn native_responses_route_is_disabled_by_default_option() {
     let app = app_with_options(Arc::new(Registry::with_default_alias()), None, false);
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/v1/responses")
-                .header("content-type", "application/json")
-                .body(body_string(r#"{"model":"gpt-5.4","input":"hello"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    for (method, uri) in [
+        (Method::POST, "/v1/responses"),
+        (Method::GET, "/v1/responses"),
+        (Method::POST, "/v1/alpha/search"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(body_string(r#"{"model":"gpt-5.4","input":"hello"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+    }
 }
 
 #[tokio::test]

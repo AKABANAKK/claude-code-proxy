@@ -32,6 +32,17 @@ The bind address comes from `CCP_BIND_ADDRESS` or `bindAddress`. Interactive std
 
 Plain mode continues collecting monitor history and supports separate dashboards. SIGTERM (Unix) and Ctrl-C request graceful service shutdown.
 
+## `codex serve` and `codex profile`
+
+```sh
+claude-code-proxy codex serve [--port <PORT>] [--no-monitor]
+claude-code-proxy codex profile [--port <PORT>]
+```
+
+`codex serve` starts a loopback listener for the current Codex login. It initializes only Codex and enables the Responses API, including WebSockets and standalone search. Use `--no-monitor` for plain output.
+
+`codex profile` prints TOML for a named Codex CLI provider. Both commands default to port `18766` independently of the regular listener's `PORT` and `config.json` port. Pass the same `--port` to both commands to override it. To attach a separate dashboard, run `claude-code-proxy monitor --url http://127.0.0.1:18766`. See [Use Codex CLI as the client](/providers/codex/#use-codex-cli-as-the-client) for setup.
+
 ## `monitor`
 
 ```sh
@@ -66,7 +77,7 @@ claude-code-proxy <provider> auth <action>
 
 | Provider | `login` | `device` | `status` | `logout` |
 | --- | --- | --- | --- | --- |
-| `codex` | Browser PKCE | Device code | Account, expiry, storage | Delete proxy credential |
+| `codex` | Points to `codex login` | Points to `codex login` | Account, expiry, CLI file | Points to `codex logout` |
 | `kimi` | Device code | Unsupported | User, expiry, scope, storage | Delete proxy credential |
 | `grok` | Browser PKCE | Device code | Expiry and storage | Delete proxy credential |
 | `cursor` | Browser polling flow | Unsupported | Source, claims, expiry | Delete proxy credential |
@@ -74,7 +85,8 @@ claude-code-proxy <provider> auth <action>
 Examples:
 
 ```sh
-claude-code-proxy codex auth login
+codex login
+claude-code-proxy codex auth status
 claude-code-proxy grok auth device
 claude-code-proxy kimi auth status
 claude-code-proxy cursor auth logout
@@ -82,7 +94,7 @@ claude-code-proxy cursor auth logout
 
 A missing credential makes `auth status` exit with status 1. Other provider command failures exit with status 2. Successful commands exit with status 0.
 
-Logout removes the local proxy-owned credential. It does not call the provider to revoke a refresh token.
+For Codex, sign out through `codex logout`. For the other providers, logout removes the local proxy-owned credential without revoking the refresh token upstream.
 
 ## Claude accounts
 
