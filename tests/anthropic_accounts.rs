@@ -469,6 +469,10 @@ fn list_shows_selection_reset_wait_and_remaining_usage_percentages() {
     );
 
     let stdout = list_output(&config);
+    assert_eq!(
+        listed_account_names(&stdout),
+        ["current", "spare", "unknown", "waiting"]
+    );
     let current = listed_account(&stdout, "current");
     assert!(current.contains("[稼働中]"));
     assert!(!current.contains("12.3%"));
@@ -750,8 +754,8 @@ fn list_defaults_to_use_order_and_supports_explicit_available_at_sort() {
     }
     let default_output = list_output(&config);
     let use_order = [
-        "expired",
         "ready",
+        "expired",
         "unknown",
         "early",
         "retry",
@@ -1631,7 +1635,7 @@ async fn monitor_reports_upstream_429_details_and_preserves_the_wire_response() 
 }
 
 #[tokio::test]
-async fn running_proxy_and_list_rank_by_priority_and_highest_weekly_usage() {
+async fn running_proxy_and_list_keep_the_current_account_until_failover_at_equal_priority() {
     use std::time::Duration;
     use tokio::io::AsyncWriteExt;
 
@@ -1665,7 +1669,7 @@ async fn running_proxy_and_list_rank_by_priority_and_highest_weekly_usage() {
                 .find(|name| headers.contains(&format!("Bearer test-token-{name}\r\n")))
                 .unwrap();
             let message = body["messages"][0]["content"].as_str().unwrap();
-            let status = if name == "third" && message == "retry" {
+            let status = if name == "first" && message == "retry" {
                 "429 Too Many Requests\r\nretry-after: 0"
             } else {
                 "200 OK"
@@ -1707,6 +1711,15 @@ async fn running_proxy_and_list_rank_by_priority_and_highest_weekly_usage() {
         .unwrap();
     for message in ["before", "after", "retry"] {
         if message == "after" {
+            // Selection is persisted in the background. Let the CLI see it
+            // before a more heavily used peer moves into the same priority.
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !listed_account(&list_output(&config), "first").contains("[稼働中]") {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
             anthropic_accounts_command(&config, &["set-priority", "third", "100"])
                 .unwrap()
                 .assert()
@@ -1724,8 +1737,8 @@ async fn running_proxy_and_list_rank_by_priority_and_highest_weekly_usage() {
             ]
         } else {
             [
-                "third",
                 "first",
+                "third",
                 "tied",
                 "second",
                 "unknown",
@@ -1762,9 +1775,9 @@ async fn running_proxy_and_list_rank_by_priority_and_highest_weekly_usage() {
         attempts,
         [
             ("before".into(), "first"),
-            ("after".into(), "third"),
-            ("retry".into(), "third"),
+            ("after".into(), "first"),
             ("retry".into(), "first"),
+            ("retry".into(), "third"),
         ]
     );
 }
@@ -2101,8 +2114,9 @@ async fn update_drops_five_hour_usage_and_does_not_restore_absent_weekly_windows
     assert_eq!(stdout.lines().count(), names.len() + 1);
     assert_eq!(
         listed_account_names(&stdout),
-        ["without_five_hour", "weekly_only", "without_fable"]
+        ["weekly_only", "without_five_hour", "without_fable"]
     );
+    assert_eq!(listed_cell(&stdout, "weekly_only", "status"), "[稼働中]");
     for (name, fable) in [
         ("weekly_only", None),
         ("without_fable", None),

@@ -168,10 +168,13 @@ request. `list` displays an aligned table with the following sortable columns.
 | `added_at` | Registration date | Full registration timestamp |
 
 `list` defaults to the proxy's selection order using the latest saved usage.
-Accounts with confirmed capacity appear first. They are sorted by priority
-descending, then by the higher usage of `7d` and `7d_oi` descending. If their
-maximum usage ties, the higher usage in the other window comes first. One current
-window is enough to rank an account. Accounts with both windows unknown follow
+Accounts with confirmed capacity appear first. If the current account still has
+confirmed capacity at the highest priority, it stays first until it reaches the
+configured threshold or loses eligibility or priority. The other accounts are
+sorted by priority descending, then by the higher usage of `7d` and `7d_oi`
+descending. If their maximum usage ties, the higher usage in the other window
+comes first. One current window is enough to rank an account.
+Accounts with both windows unknown follow
 all accounts with confirmed capacity, ordered by priority descending.
 For equal ranks, the list follows registration order from the current account
 with wraparound, as the proxy does when moving to the next candidate.
