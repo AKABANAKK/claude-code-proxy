@@ -182,13 +182,18 @@ in normally, with `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_API_KEY` unset. Restart
 the proxy after adding or removing accounts. Once accounts are registered, the
 proxy replaces the forwarded `Authorization` header with the selected token.
 
-For each Claude request, the proxy prefers accounts with observed weekly capacity.
-It selects the highest priority (0–100, default 0), then the highest usage in
-either `7d` or `7d_oi`. If that usage ties, the higher usage in the other window
-wins. A single observed window is enough. Accounts with both usages unknown
-come after every account with confirmed capacity. Equal ranks follow registration
-order from the current account. `CCP_ANTHROPIC_ACTIVE_ACCOUNT=work` breaks a tie
-at startup. Priority edits apply to the next Claude request.
+For each Claude request, the proxy checks weekly capacity and priority
+(0–100, default 0). It keeps the current account while it has confirmed
+capacity at the highest available priority, even if another account at that
+priority reports higher usage.
+
+At startup or when a new account is needed, the proxy chooses the account
+with the least weekly allowance left at that priority. It compares the higher
+usage of `7d` and `7d_oi` first, then the other window. One observed window is
+enough. Accounts with both usages unknown follow those with confirmed capacity.
+Equal ranks follow registration order from the current account.
+`CCP_ANTHROPIC_ACTIVE_ACCOUNT=work` breaks a tie at startup. Priority edits apply
+to the next Claude request.
 
 `anthropic accounts list` shows accounts in this selection order using saved
 usage. Blocked accounts follow in order of recovery, and invalid accounts appear last.

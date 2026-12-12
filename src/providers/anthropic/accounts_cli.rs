@@ -93,7 +93,7 @@ impl AccountColumn {
 
 fn accounts_sort_help() -> String {
     format!(
-        "Defaults to the proxy's account selection order: confirmed capacity first, then descending priority and highest weekly usage.\n\
+        "Defaults to the proxy's account selection order. Among accounts with confirmed capacity at the highest priority, keep the active account or choose the highest weekly usage.\n\
          To sort by one column, use <column>:asc or <column>:desc.\n\
          Columns: {}.\n\
          Usage columns sort numerically, dates chronologically, and name/status by text.\n\
@@ -135,6 +135,7 @@ impl FromStr for AccountsListSort {
 
 struct AccountListEntry<'a> {
     registration_index: usize,
+    active: bool,
     rank: AccountRank,
     account: &'a accounts::StoredAnthropicAccount,
     snapshot: Option<&'a Value>,
@@ -328,6 +329,7 @@ fn list_accounts(
             };
             AccountListEntry {
                 registration_index: index,
+                active,
                 rank,
                 account,
                 snapshot,
@@ -384,7 +386,7 @@ fn list_accounts(
     Ok(())
 }
 
-fn sort_by_use_order(entries: &mut [AccountListEntry<'_>], mut cursor: usize) {
+fn sort_by_use_order(mut entries: &mut [AccountListEntry<'_>], mut cursor: usize) {
     // Stable sorting keeps registration order inside each group of equal ranks.
     entries.sort_by(|left, right| {
         right
@@ -392,6 +394,17 @@ fn sort_by_use_order(entries: &mut [AccountListEntry<'_>], mut cursor: usize) {
             .partial_cmp(&left.rank)
             .unwrap_or(Ordering::Equal)
     });
+    // Continuity affects only the next selection. The remaining accounts
+    // follow normal priority and usage order from that selection onward.
+    if let Some(best) = entries.first()
+        && let Some(index) = entries
+            .iter()
+            .position(|e| e.active && e.rank.can_continue(best.rank))
+    {
+        entries[..=index].rotate_right(1);
+        cursor = entries[0].registration_index;
+        entries = &mut entries[1..];
+    }
     for tied in entries.chunk_by_mut(|left, right| left.rank == right.rank) {
         if matches!(tied[0].rank, AccountRank::Invalid | AccountRank::Blocked(_)) {
             break;

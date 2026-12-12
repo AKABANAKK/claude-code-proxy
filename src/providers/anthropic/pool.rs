@@ -43,6 +43,14 @@ pub(super) enum AccountRank {
 }
 
 impl AccountRank {
+    /// Keep a current weekly allowance until it runs out. A change in usage
+    /// alone cannot displace it, but a higher priority or a block still can.
+    pub(super) fn can_continue(self, best: Self) -> bool {
+        matches!((self, best),
+            (Self::Available(current, ..), Self::Available(top, ..)) if current == top
+        )
+    }
+
     pub(super) fn available(
         priority: AccountPriority,
         now: u64,
@@ -219,8 +227,8 @@ impl AccountPool {
         }
     }
 
-    /// Prefer confirmed capacity, then descending priority and weekly utilization.
-    /// Equal ranks follow registration order starting at the current account.
+    /// Keep the current account at the highest available priority. When a new
+    /// account is needed, prefer the one with the least weekly allowance left.
     pub fn active(&mut self, now_unix_secs: u64) -> Option<PoolAccount> {
         self.active = self.next_account_index(now_unix_secs, &[])?;
         Some(self.accounts[self.active].account.clone())
@@ -572,6 +580,7 @@ impl AccountPool {
 
     fn next_account_index(&self, now: u64, tried_accounts: &[String]) -> Option<usize> {
         let mut best = None;
+        let mut current = None;
         for offset in 0..self.accounts.len() {
             let index = (self.active + offset) % self.accounts.len();
             let state = &self.accounts[index];
@@ -592,11 +601,21 @@ impl AccountPool {
                     })
                 }),
             );
+            // The startup cursor breaks ties but does not count as a selection.
+            if self.last_used == Some(index) {
+                current = Some((index, rank));
+            }
             if best.is_none_or(|(_, best_rank)| rank > best_rank) {
                 best = Some((index, rank));
             }
         }
-        best.map(|(index, _)| index)
+        let (best_index, best_rank) = best?;
+        if let Some((index, rank)) = current
+            && rank.can_continue(best_rank)
+        {
+            return Some(index);
+        }
+        Some(best_index)
     }
 
     pub(super) fn next_recovery(&self, now: u64) -> Option<u64> {
@@ -976,9 +995,10 @@ mod tests {
         );
         assert_eq!(
             pool.select(NOW_UNIX_SECS, &[]).unwrap().account.name,
-            "peer"
+            "primary",
+            "a peer's increased usage must not interrupt the current account"
         );
-        for (target, next) in [(&targets[1], "primary"), (&targets[0], "reserve")] {
+        for (target, next) in [(&targets[0], "peer"), (&targets[1], "reserve")] {
             pool.observe(
                 target,
                 StatusCode::OK,
@@ -994,6 +1014,48 @@ mod tests {
                 .name,
             "peer"
         );
+    }
+
+    #[test]
+    fn keeps_using_the_selected_account_until_either_weekly_window_reaches_98_percent() {
+        for window in WATCHED_WINDOWS {
+            let mut pool = AccountPool::new(
+                vec![account("spare"), account("current"), account("next")],
+                crate::config::DEFAULT_ANTHROPIC_SWITCH_THRESHOLD,
+                Some("spare"),
+            );
+            let targets = pool.observation_targets();
+            for (target, used) in targets.iter().zip([0.5, 0.8, 0.7]) {
+                pool.observe(
+                    target,
+                    StatusCode::OK,
+                    &usage(window, used, Some(LATE_RECOVERY_UNIX_SECS)),
+                    NOW_UNIX_SECS,
+                );
+            }
+            let first = pool.select(NOW_UNIX_SECS, &[]).unwrap();
+            assert_eq!(first.account.name, "current");
+
+            // Another session has consumed more of the next account's allowance.
+            pool.observe(
+                &targets[2],
+                StatusCode::OK,
+                &usage(window, 0.97999, Some(LATE_RECOVERY_UNIX_SECS)),
+                NOW_UNIX_SECS,
+            );
+            for (used, expected) in [(0.9799, "current"), (0.98, "next")] {
+                pool.observe(
+                    &first,
+                    StatusCode::OK,
+                    &usage(window, used, Some(LATE_RECOVERY_UNIX_SECS)),
+                    NOW_UNIX_SECS,
+                );
+                assert_eq!(
+                    pool.select(NOW_UNIX_SECS, &[]).unwrap().account.name,
+                    expected
+                );
+            }
+        }
     }
 
     #[test]

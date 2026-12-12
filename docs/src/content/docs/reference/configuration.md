@@ -197,13 +197,21 @@ missing or invalid. During a normal request, a 429 without a retry deadline or
 an exhausted weekly window excludes the account only for that request.
 When several blocks apply, the latest recovery time wins.
 
-For each Claude request, the proxy ranks accounts with confirmed capacity by
-priority descending, then by the higher usage of the two current weekly windows
-descending. A tie is resolved by usage in the other window, then registration
-order starting with the current account. One observed window is sufficient.
+For each Claude request, the proxy checks which accounts have confirmed capacity
+and the highest priority. It keeps the current account while it remains in that
+group, even if a peer's usage rises above it. At startup or when the current
+account leaves that group, the proxy prefers the highest usage in either weekly
+window. A tie is resolved by usage in the other window, then registration order
+starting with the current account. One observed window is sufficient.
 Accounts with both usages unknown follow all confirmed candidates, in priority
 order. An exhausted window whose reset time or fallback wait has elapsed needs
 a fresh observation to count toward the usage ranking.
+
+For example, suppose A and B have the same priority and have used 80% and
+60% respectively. The proxy selects A. If B later reaches 90%, A continues.
+Once A reaches the default 98% threshold, the next request uses B if B is
+still eligible.
+
 If every valid account is blocked, the proxy returns HTTP 429 with the earliest
 recovery delay in `Retry-After`. An upstream HTTP 429 triggers a retry with the
 next available account. Each account is tried at most once per request. If all
