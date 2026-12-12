@@ -68,7 +68,7 @@ All keys are optional. An unreadable file, malformed JSON, or incompatible field
 | Environment | Config key | Default | Purpose |
 | --- | --- | --- | --- |
 | `CCP_BIND_ADDRESS` | `bindAddress` | `127.0.0.1` | Listener IP address. |
-| `PORT` | `port` | `18765` | Listener port. |
+| `PORT` | `port` | `18765` | Regular `serve` listener port. `codex serve` and `codex profile` default to `18766` and accept a separate `--port`. |
 | `CCP_CONFIG_DIR` | none | Platform config directory | Replaces the configuration and file-backed auth root. |
 | `CCP_ALIAS_PROVIDER` | `aliasProvider` | `anthropic` | Routes recognized Anthropic-style aliases through `anthropic`, `codex`, or `kimi`. |
 | `CCP_AUTO_REVIEW_MODEL` | `autoReviewModel` | `gpt-6-luna` for Codex | Routes Claude Code's non-streaming, tool-free Bash security-review classifier through a registered model. |

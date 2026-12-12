@@ -39,9 +39,9 @@ claude-code-proxy codex serve [--port <PORT>] [--no-monitor]
 claude-code-proxy codex profile [--port <PORT>]
 ```
 
-`codex serve` starts a loopback listener for the current Codex login. It initializes only Codex and enables the Responses API, including WebSockets and standalone search. The regular `serve` port and monitor options apply.
+`codex serve` starts a loopback listener for the current Codex login. It initializes only Codex and enables the Responses API, including WebSockets and standalone search. Use `--no-monitor` for plain output.
 
-`codex profile` prints TOML for a named Codex CLI provider. Both commands use the configured port by default. See [Use Codex CLI as the client](/providers/codex/#use-codex-cli-as-the-client) for setup.
+`codex profile` prints TOML for a named Codex CLI provider. Both commands default to port `18766` independently of the regular listener's `PORT` and `config.json` port. Pass the same `--port` to both commands to override it. To attach a separate dashboard, run `claude-code-proxy monitor --url http://127.0.0.1:18766`. See [Use Codex CLI as the client](/providers/codex/#use-codex-cli-as-the-client) for setup.
 
 ## `monitor`
 

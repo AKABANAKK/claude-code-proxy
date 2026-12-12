@@ -24,11 +24,11 @@ The proxy reads one file-backed ChatGPT login from the Codex CLI and writes refr
 
 ## Use Codex CLI as the client
 
-Create a named profile once. This example uses Codex CLI 0.177.3 and port 18766 so the usual proxy can keep running on 18765. Choose a new profile name if `ccp.config.toml` already exists.
+Create a named profile once. The dedicated Codex listener and generated profile default to port 18766 so the Claude Code proxy can keep running on port 18765. This example uses Codex CLI 0.177.3. Choose a new profile name if `ccp.config.toml` already exists.
 
 ```sh
-claude-code-proxy codex profile --port 18766 > "${CODEX_HOME:-$HOME/.codex}/ccp.config.toml"
-claude-code-proxy codex serve --port 18766
+claude-code-proxy codex profile > "${CODEX_HOME:-$HOME/.codex}/ccp.config.toml"
+claude-code-proxy codex serve
 ```
 
 In another terminal, start a conversation or resume one previously started with the profile.
@@ -42,7 +42,7 @@ codex -p ccp resume --last
 - The profile selects a local Responses provider with WebSockets and HTTP support. It contains no tokens or API keys. Running Codex without `-p ccp` leaves the default provider in effect.
 - The profile enables the experimental standalone search feature. The CLI may display a warning. Codex's `web_search` setting controls search access.
 - `/compact` uses remote compaction v2 over Responses. The CLI manages conversation history, tool results and `previous_response_id`. No Claude Code continuation or compaction flags are required.
-- To use the regular multi-provider listener, start `CCP_CODEX_RESPONSES_API=1 claude-code-proxy serve` and generate the profile for its port. Keep this unauthenticated listener on loopback.
+- To use the regular multi-provider listener, start `CCP_CODEX_RESPONSES_API=1 claude-code-proxy serve` and generate the profile with `claude-code-proxy codex profile --port 18765` for its default port. Keep this unauthenticated listener on loopback.
 
 ## Models and fast mode
 

@@ -96,13 +96,13 @@ The opt-in Images API returns base64 image data and consumes the signed-in accou
 
 ## Use Codex CLI through the local proxy
 
-After `codex login`, create a separate CLI profile once. Pick a free port and
-use the same port for both commands. The example leaves port 18765 available
-for an existing proxy.
+After `codex login`, create a separate CLI profile once. The dedicated Codex
+listener defaults to `127.0.0.1:18766`. The regular Claude Code proxy can keep
+running on port 18765.
 
 ```sh
-claude-code-proxy codex profile --port 18766 > "${CODEX_HOME:-$HOME/.codex}/ccp.config.toml"
-claude-code-proxy codex serve --port 18766
+claude-code-proxy codex profile > "${CODEX_HOME:-$HOME/.codex}/ccp.config.toml"
+claude-code-proxy codex serve
 ```
 
 Run `codex -p ccp -m gpt-6-sol` in another terminal. The profile contains no

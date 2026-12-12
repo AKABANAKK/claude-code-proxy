@@ -12,6 +12,7 @@ use claude_code_proxy::{
 use std::io::IsTerminal;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const DEFAULT_CODEX_CLI_PORT: u16 = 18766;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -85,16 +86,16 @@ enum CodexCommand {
     Provider(ProviderGroup),
     /// Start the local proxy using just the current Codex login
     Serve {
-        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
-        port: Option<u16>,
+        #[arg(long, default_value_t = DEFAULT_CODEX_CLI_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
         #[arg(long = "no-monitor", action = ArgAction::SetTrue)]
         no_monitor: bool,
     },
     /// Print a local Codex CLI profile to standard output
     Profile {
-        /// Override the configured proxy port
-        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
-        port: Option<u16>,
+        /// Port used by the Codex CLI listener
+        #[arg(long, default_value_t = DEFAULT_CODEX_CLI_PORT, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
     },
 }
 
@@ -125,7 +126,11 @@ fn main() -> Result<()> {
             println!("claude-code-proxy {}", VERSION);
             Ok(())
         }
-        Commands::Serve { port, no_monitor } => start_proxy(ProxyMode::All, port, no_monitor),
+        Commands::Serve { port, no_monitor } => start_proxy(
+            ProxyMode::All,
+            port.unwrap_or_else(config::port),
+            no_monitor,
+        ),
         Commands::Demo => {
             let registry = Registry::with_default_alias();
             tui::run_mock_monitor(config::port(), &registry)
@@ -159,9 +164,7 @@ fn main() -> Result<()> {
             CodexCommand::Serve { port, no_monitor } => {
                 start_proxy(ProxyMode::CodexOnly, port, no_monitor)
             }
-            CodexCommand::Profile { port } => {
-                print_codex_profile(port.unwrap_or_else(config::port))
-            }
+            CodexCommand::Profile { port } => print_codex_profile(port),
         },
         Commands::Kimi { command } => run_provider_cli("kimi", command),
         Commands::Cursor { command } => run_provider_cli("cursor", command),
@@ -170,18 +173,11 @@ fn main() -> Result<()> {
     }
 }
 
-fn start_proxy(mode: ProxyMode, port: Option<u16>, no_monitor: bool) -> Result<()> {
+fn start_proxy(mode: ProxyMode, effective_port: u16, no_monitor: bool) -> Result<()> {
     let bind_address = match mode {
         ProxyMode::All => config::bind_address(),
         ProxyMode::CodexOnly => codex_address()?.to_string(),
     };
-    let effective_port = port.unwrap_or_else(config::port);
-    if mode == ProxyMode::CodexOnly {
-        anyhow::ensure!(
-            effective_port != 0,
-            "Choose a nonzero port for the Codex CLI"
-        );
-    }
     let registry = std::sync::Arc::new(mode.registry());
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -265,7 +261,6 @@ fn codex_address() -> Result<std::net::IpAddr> {
 }
 
 fn print_codex_profile(port: u16) -> Result<()> {
-    anyhow::ensure!(port != 0, "Choose a nonzero port for the Codex CLI");
     let addr = std::net::SocketAddr::new(codex_address()?, port);
     println!(
         r#"model_provider = "ccp"
@@ -490,6 +485,20 @@ fn alias_names() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_listener_and_profile_share_a_dedicated_default_port() {
+        for command in ["serve", "profile"] {
+            let cli = Cli::try_parse_from(["claude-code-proxy", "codex", command]).unwrap();
+            assert!(matches!(
+                cli.command,
+                Some(Commands::Codex {
+                    command: CodexCommand::Serve { port: 18766, .. }
+                        | CodexCommand::Profile { port: 18766 }
+                })
+            ));
+        }
+    }
 
     #[test]
     fn default_serve_selects_monitor_on_tty() {

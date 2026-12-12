@@ -129,6 +129,17 @@ fn check_auth(headers: &HeaderMap) {
 #[test]
 fn profile_selects_loopback_responses_without_credentials() {
     let home = TempDir::new().unwrap();
+    let defaults = command(&home)
+        .env("PORT", "18765")
+        .arg("profile")
+        .output()
+        .unwrap();
+    assert!(defaults.status.success());
+    assert!(
+        String::from_utf8(defaults.stdout)
+            .unwrap()
+            .contains("http://127.0.0.1:18766/v1")
+    );
     let output = command(&home)
         .env("CCP_BIND_ADDRESS", "0.0.0.0")
         .args(["profile", "--port", "23456"])
