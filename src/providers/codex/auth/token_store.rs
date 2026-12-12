@@ -58,6 +58,13 @@ pub struct CodexCliAuthStore {
 }
 
 impl CodexCliAuthStore {
+    pub(in crate::providers::codex) fn registered(path: PathBuf, identity: String) -> Self {
+        Self {
+            path,
+            identity: Some(identity),
+        }
+    }
+
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
@@ -198,12 +205,6 @@ pub fn codex_auth_file() -> PathBuf {
 }
 
 pub fn file_store() -> CodexTokenStore<DefaultCodexAuthStore> {
-    if let Some((path, identity)) = super::super::accounts::selected_login() {
-        return CodexTokenStore::new(CodexCliAuthStore {
-            path,
-            identity: Some(identity),
-        });
-    }
     CodexTokenStore::new(CodexCliAuthStore::new(codex_auth_file()))
 }
 

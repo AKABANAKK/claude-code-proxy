@@ -20,7 +20,7 @@ codex login
 claude-code-proxy codex auth status
 ```
 
-The proxy reads one file-backed ChatGPT login from the Codex CLI and writes refreshed tokens to the same file. See [Files and storage](/reference/files-and-storage/) for credential locations. If your CLI only stores credentials in the OS keyring, select `cli_auth_credentials_store = "file"` in your Codex configuration before signing in.
+The proxy reads file-backed ChatGPT credentials from the Codex CLI and writes refreshed tokens to the same file. See [Files and storage](/reference/files-and-storage/) for credential locations. If your CLI only stores credentials in the OS keyring, select `cli_auth_credentials_store = "file"` in your Codex configuration before signing in.
 
 ## Use Codex CLI as the client
 
@@ -38,7 +38,7 @@ codex -p ccp -m gpt-6-sol
 codex -p ccp resume --last
 ```
 
-- `codex serve` listens on loopback and initializes only Codex. It skips Claude account checks. The current account's usage limits apply throughout the session.
+- `codex serve` listens on loopback and initializes only Codex. It skips Claude account checks.
 - The profile selects a local Responses provider with WebSockets and HTTP support. It contains no tokens or API keys. Running Codex without `-p ccp` leaves the default provider in effect.
 - The profile enables the experimental standalone search feature. The CLI may display a warning. Codex's `web_search` setting controls search access.
 - `/compact` uses remote compaction v2 over Responses. The CLI manages conversation history, tool results and `previous_response_id`. No Claude Code continuation or compaction flags are required.
@@ -51,10 +51,10 @@ Use `claude-code-proxy codex accounts add personal --current` to register an exi
 ```sh
 claude-code-proxy codex accounts update
 claude-code-proxy codex accounts list priority:desc
-claude-code-proxy codex serve --account personal
+claude-code-proxy codex serve
 ```
 
-Each dedicated listener uses one account throughout its lifetime. See [Codex accounts](/reference/command-reference/#codex-accounts) for priority, available usage, sorting and removal.
+The listener chooses a login automatically and checks weekly availability at each turn. See [Codex accounts](/reference/command-reference/#codex-accounts) for priority, available usage, sorting and removal.
 
 ## Models and fast mode
 

@@ -159,7 +159,9 @@ Codex Responses uses native passthrough and forwards `parallel_tool_calls` uncha
 
 ## `GET /v1/responses` (WebSocket)
 
-Use [the Codex CLI profile](/providers/codex/#use-codex-cli-as-the-client) with `codex serve`, or enable the Responses API on the regular listener. Each CLI connection gets its own Codex WebSocket on the first valid `response.create`. Send one request at a time. Warm-up requests, tool outputs, `previous_response_id`, compaction v2 input and cancellation stay on that connection. The proxy never replays a sent request. If the connection closes, the CLI handles reconnection and history.
+Use [the Codex CLI profile](/providers/codex/#use-codex-cli-as-the-client) with `codex serve`, or enable the Responses API on the regular listener. Each CLI connection opens its own upstream WebSocket on the first valid `response.create`. Send one request at a time. The proxy forwards warm-up requests, tool outputs, `previous_response_id`, compaction v2 input and cancellation.
+
+With [registered accounts](/reference/command-reference/#codex-accounts), a change of login opens a new upstream socket while the CLI stays connected. For a continuation of the last completed response, the proxy rebuilds the input from that connection's history, preserving tool call IDs. If the history is unavailable or contains an unresolved item reference, send the full conversation. An explicit quota rejection can trigger a retry before output. The proxy never retries after a tool call, partial output, cancellation or disconnect. If the CLI connection closes, the CLI handles reconnection and history.
 
 ## `POST /v1/alpha/search`
 

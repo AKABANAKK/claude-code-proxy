@@ -2,7 +2,8 @@ use super::{Account, now_seconds, usage::Usage};
 use crate::providers::account_common::{
     compare_sort_values, format_account_added_date, format_local_date, print_table,
 };
-use anyhow::{Context, Result};
+use crate::providers::codex::client::CodexError;
+use anyhow::Result;
 use jiff::tz::TimeZone;
 use std::{cmp::Ordering, str::FromStr};
 
@@ -56,12 +57,35 @@ struct Row {
     availability: Availability,
 }
 
+const WEEKLY_THRESHOLD: f64 = 98.0;
+const UNKNOWN_RESET_WAIT: u64 = 15 * 60;
+
+fn deadline(usage: &Usage) -> Option<u64> {
+    usage.weekly.and_then(|window| {
+        window.reset.or_else(|| {
+            (window.percent >= WEEKLY_THRESHOLD)
+                .then(|| usage.observed_at.saturating_add(UNKNOWN_RESET_WAIT))
+        })
+    })
+}
+
 fn availability(usage: &Usage, now: u64) -> Availability {
-    match usage.weekly {
-        None => Availability::Unobserved,
-        Some(w) if w.reset.is_some_and(|at| at <= now) => Availability::Unobserved,
-        Some(w) if w.percent >= 100.0 => Availability::Waiting(w.reset.unwrap_or(u64::MAX)),
-        Some(_) => Availability::Ready,
+    if usage.invalid {
+        return Availability::Invalid;
+    }
+    let reset = deadline(usage);
+    let exhausted = usage.weekly.is_some_and(|w| w.percent >= WEEKLY_THRESHOLD);
+    if let Some(at) = usage
+        .retry_until
+        .max(reset.filter(|_| exhausted))
+        .filter(|at| *at > now)
+    {
+        return Availability::Waiting(at);
+    }
+    if usage.weekly.is_some() && reset.is_none_or(|at| at > now) {
+        Availability::Ready
+    } else {
+        Availability::Unobserved
     }
 }
 
@@ -95,6 +119,9 @@ impl Row {
                 .cmp(&other.availability)
                 .then_with(|| other.account.priority.cmp(&self.account.priority))
                 .then_with(|| {
+                    if self.availability != Availability::Ready {
+                        return Ordering::Equal;
+                    }
                     compare_sort_values(
                         self.usage.weekly.map(|w| w.percent),
                         other.usage.weekly.map(|w| w.percent),
@@ -142,13 +169,18 @@ impl Row {
     fn display(&self, index: usize, now: u64, zone: &TimeZone) -> [String; COLUMNS.len()] {
         let weekly = match self.usage.weekly {
             Some(w) => {
-                let stale = if w.reset.is_some_and(|ts| ts <= now) {
+                let stale = if deadline(&self.usage).is_some_and(|ts| ts <= now) {
                     "*"
                 } else {
                     ""
                 };
+                let decimals = w
+                    .percent
+                    .to_string()
+                    .split_once('.')
+                    .map_or(1, |(_, digits)| digits.len().max(1));
                 format!(
-                    "{:.1}%{} (reset {})",
+                    "{:.decimals$}%{} (reset {})",
                     w.percent,
                     stale,
                     format_local_date(w.reset, zone)
@@ -173,15 +205,60 @@ impl Row {
     }
 }
 
-pub(super) fn preferred(accounts: Vec<Account>) -> Result<Account> {
+fn selection_order(rows: &mut [Row], current: Option<&str>) {
+    // Equal candidates are visited in registration order, starting at the
+    // current login. A priority change still takes effect on the next request.
+    if let Some(i) = rows
+        .iter()
+        .position(|r| Some(r.account.id.as_str()) == current)
+    {
+        rows.rotate_left(i);
+    }
+    rows.sort_by(|a, b| a.compare(b, None));
+    if let Some(best) = rows.first()
+        && let Some(index) = rows.iter().position(|r| {
+            Some(r.account.id.as_str()) == current
+                && r.availability == Availability::Ready
+                && r.account.priority == best.account.priority
+        })
+    {
+        rows[..=index].rotate_right(1);
+    }
+}
+
+pub(super) fn preferred(
+    accounts: Vec<Account>,
+    current: Option<&str>,
+    tried: &[String],
+) -> Result<Account, CodexError> {
     let now = now_seconds();
-    accounts
-        .into_iter()
-        .map(|a| Row::new(a, now))
-        .filter(|r| r.availability != Availability::Invalid)
-        .min_by(|a, b| a.compare(b, None))
-        .map(|r| r.account)
-        .context("No registered Codex login is valid. Check codex accounts list.")
+    let mut rows: Vec<_> = accounts.into_iter().map(|a| Row::new(a, now)).collect();
+    selection_order(&mut rows, current);
+    let mut retry_at = None;
+    for row in rows {
+        match row.availability {
+            Availability::Ready | Availability::Unobserved if !tried.contains(&row.account.id) => {
+                return Ok(row.account);
+            }
+            Availability::Waiting(until) => {
+                retry_at.get_or_insert(until);
+            }
+            _ => (),
+        }
+    }
+    if retry_at.is_some() || !tried.is_empty() {
+        let mut error = CodexError::new(
+            429,
+            "No registered Codex account is currently available".into(),
+        );
+        error.retry_after = retry_at.map(|t| t.saturating_sub(now).to_string());
+        Err(error)
+    } else {
+        Err(CodexError::new(
+            401,
+            "No registered Codex login is valid. Check codex accounts list.".into(),
+        ))
+    }
 }
 
 pub(super) fn list(accounts: Vec<Account>, sort: Option<Sort>, failed: &[String]) -> Result<()> {
@@ -202,7 +279,15 @@ pub(super) fn list(accounts: Vec<Account>, sort: Option<Sort>, failed: &[String]
             row
         })
         .collect();
-    entries.sort_by(|a, b| a.compare(b, sort));
+    if sort.is_some() {
+        entries.sort_by(|a, b| a.compare(b, sort));
+    } else {
+        let current = entries
+            .iter()
+            .find(|r| r.account.active())
+            .map(|r| r.account.id.clone());
+        selection_order(&mut entries, current.as_deref());
+    }
     rows.extend(
         entries
             .iter()
@@ -223,15 +308,33 @@ mod tests {
         let mut usage = Usage {
             weekly: None,
             observed_at: 1,
+            ..Default::default()
         };
         assert!(availability(&usage, 1) == Availability::Unobserved);
         usage.weekly = Some(Window {
-            percent: 99.9,
+            percent: 97.99,
             reset: Some(40),
         });
         assert!(availability(&usage, 1) == Availability::Ready);
-        usage.weekly.as_mut().unwrap().percent = 100.0;
+        usage.weekly.as_mut().unwrap().percent = 98.0;
         assert!(availability(&usage, 1) == Availability::Waiting(40));
         assert!(availability(&usage, 40) == Availability::Unobserved);
+    }
+
+    #[test]
+    fn missing_weekly_reset_and_retry_deadlines_expire_independently() {
+        let mut usage = Usage {
+            weekly: Some(Window {
+                percent: 98.0,
+                reset: None,
+            }),
+            observed_at: 100,
+            ..Default::default()
+        };
+        assert!(availability(&usage, 999) == Availability::Waiting(1000));
+        assert!(availability(&usage, 1000) == Availability::Unobserved);
+        usage.retry_until = Some(1200);
+        assert!(availability(&usage, 1000) == Availability::Waiting(1200));
+        assert!(availability(&usage, 1200) == Availability::Unobserved);
     }
 }
