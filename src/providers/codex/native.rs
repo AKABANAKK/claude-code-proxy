@@ -500,6 +500,9 @@ impl NativeResponseObserver {
     }
 
     fn record_event(&mut self, event: Option<&str>, value: Value) {
+        if value["type"] == "codex.rate_limits" {
+            super::accounts::observe_limits(&value);
+        }
         self.update_usage(&value);
         self.update_outcome(&value);
         let mut captured = value;

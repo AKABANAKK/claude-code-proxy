@@ -25,6 +25,10 @@ Windows falls back to `%USERPROFILE%/AppData/Roaming` and `%USERPROFILE%/AppData
 
 Codex uses the file created by `codex login`. The proxy looks up `CCP_CODEX_AUTH_FILE` first, then `$CODEX_HOME/auth.json`, then `~/.codex/auth.json`. The proxy reads one file and writes refreshed tokens back to that file. `CCP_CONFIG_DIR` leaves this location unchanged.
 
+For named Codex logins, `<configuration-root>/codex/accounts.json` stores names, registration IDs, login identity hashes, priorities, dates and linked home paths. It contains no OAuth tokens. A new sign-in managed by the proxy lives in `<configuration-root>/codex/accounts/<id>/auth.json`. Linked homes keep their existing files and are preserved when unregistered.
+
+`<state-root>/codex/accounts/<id>.json` stores observed usage and reset times. An operating-system lock marks an active login while the dedicated listener is alive. See [Codex accounts](/reference/command-reference/#codex-accounts) for available commands.
+
 Cursor uses the `claude-code-proxy.cursor` Keychain service on macOS.
 
 Kimi and Grok use `<configuration-root>/<provider>/auth.json` on every platform. Cursor uses the same file layout on Linux and Windows. File-backed credentials are written with restrictive permissions where supported.

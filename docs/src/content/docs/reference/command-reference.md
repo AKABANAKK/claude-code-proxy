@@ -35,7 +35,7 @@ Plain mode continues collecting monitor history and supports separate dashboards
 ## `codex serve` and `codex profile`
 
 ```sh
-claude-code-proxy codex serve [--port <PORT>] [--no-monitor]
+claude-code-proxy codex serve [--port <PORT>] [--no-monitor] [--account <NAME>]
 claude-code-proxy codex profile [--port <PORT>]
 ```
 
@@ -95,6 +95,46 @@ claude-code-proxy cursor auth logout
 A missing credential makes `auth status` exit with status 1. Other provider command failures exit with status 2. Successful commands exit with status 0.
 
 For Codex, sign out through `codex logout`. For the other providers, logout removes the local proxy-owned credential without revoking the refresh token upstream.
+
+## Codex accounts
+
+```sh
+claude-code-proxy codex accounts add <name> [--priority 0-100] [--current | --home <CODEX_HOME> | --device-auth]
+claude-code-proxy codex accounts set-priority <name> <0-100>
+claude-code-proxy codex accounts list [<column>:asc|desc]
+claude-code-proxy codex accounts update
+claude-code-proxy codex accounts remove <name>
+```
+
+### Register a login
+
+- `add personal --current` links the current file-backed ChatGPT login. `add work --home /path/to/codex-home` links an existing directory containing `auth.json`. Both use the original file in place.
+- `add work` starts `codex login` in a new directory reserved for that account. Add `--device-auth` for headless sign-in. The installed Codex CLI handles authentication.
+- Each registration has a unique name and login identity. Priority ranges from 0 to 100 and defaults to 0. Replacing the linked login with a different identity invalidates that registration.
+- `remove` leaves linked homes intact. For sign-ins created by `accounts add`, it removes the dedicated home and local credentials. Stop a listener using the registration before removing it.
+
+### List and update usage
+
+`list` reads local state. `update` starts the installed Codex CLI app server for each login in sequence and uses [account/rateLimits/read](https://developers.openai.com/codex/app-server/) to refresh its usage. It preserves the most recent snapshot on failure and reports which updates failed. Codex rate-limit events also refresh the active login's snapshot during native Responses streams.
+
+| Column | Meaning |
+| --- | --- |
+| `name` | Registered name |
+| `status` | Active, available, unobserved, waiting for reset, or invalid login |
+| `priority` | Startup preference |
+| `available_at` | Latest reset among exhausted windows, or current availability |
+| `5h`, `7d` | Used percentage and local reset time for each reported duration |
+| `added_at` | Registration date |
+
+For example, `claude-code-proxy codex accounts list 7d:desc` sorts by weekly usage. Missing windows display `--`. An asterisk marks a value whose reset time has passed. Column sorts keep accounts with confirmed capacity first.
+
+### Start with a named account
+
+`claude-code-proxy codex serve --account personal` uses the named login. Without an explicit name, `CCP_CODEX_AUTH_FILE` takes precedence, followed by the registry. With no registrations the proxy uses the current Codex CLI login.
+
+The default order puts accounts with observed capacity first, then accounts without recent observations, then accounts waiting for reset. Within an available group, higher priority comes first, then higher weekly usage, then registration order. A window counts as exhausted at 100%. Invalid logins are skipped.
+
+The listener chooses once at startup. A priority edit affects the next start. Requests, tool results, search and compaction stay with that login, including when the account hits its limit. The normal `serve` command and `codex auth status` continue to use the regular Codex CLI credential path.
 
 ## Claude accounts
 

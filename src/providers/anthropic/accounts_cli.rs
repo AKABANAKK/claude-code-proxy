@@ -1,9 +1,12 @@
 //! CLI entry point for proxy-owned Claude account registrations.
 
+use crate::providers::account_common::{
+    compare_sort_values, format_account_added_date, format_local_date, print_table,
+};
 use anyhow::Result;
 use axum::http::StatusCode;
 use clap::Subcommand;
-use jiff::{Timestamp, tz::TimeZone};
+use jiff::tz::TimeZone;
 use serde_json::Value;
 use std::cmp::{Ordering, Reverse};
 use std::fs::File;
@@ -11,7 +14,6 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
-use unicode_width::UnicodeWidthStr;
 
 use super::account_relay::probe_account;
 use super::account_usage::{UsageFiles, saved_window_deadline};
@@ -181,22 +183,6 @@ impl AccountsListSort {
                 self.descending,
             ),
         }
-    }
-}
-
-fn compare_sort_values<T: PartialOrd>(
-    left: Option<T>,
-    right: Option<T>,
-    descending: bool,
-) -> Ordering {
-    match (left, right) {
-        (Some(left), Some(right)) => {
-            let order = left.partial_cmp(&right).unwrap_or(Ordering::Equal);
-            if descending { order.reverse() } else { order }
-        }
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
     }
 }
 
@@ -394,22 +380,7 @@ fn list_accounts(
             format_account_added_date(account.added_at),
         ]
     }));
-    // Terminal cell widths keep Japanese names and statuses aligned too.
-    let widths: [usize; AccountColumn::ALL.len()] = std::array::from_fn(|column| {
-        rows.iter()
-            .map(|row| row[column].width())
-            .max()
-            .unwrap_or_default()
-    });
-    for row in rows {
-        let line = row
-            .iter()
-            .zip(widths)
-            .map(|(cell, width)| format!("{cell}{}", " ".repeat(width - cell.width())))
-            .collect::<Vec<_>>()
-            .join("  ");
-        println!("{}", line.trim_end());
-    }
+    print_table(rows);
     Ok(())
 }
 
@@ -657,19 +628,6 @@ fn format_window_reset_date(
     )
 }
 
-fn format_local_date(seconds: Option<u64>, time_zone: &TimeZone) -> String {
-    let reset_at = seconds
-        .and_then(|seconds| i64::try_from(seconds).ok())
-        .and_then(|seconds| Timestamp::from_second(seconds).ok());
-    match reset_at {
-        Some(reset_at) => reset_at
-            .to_zoned(time_zone.clone())
-            .strftime("%Y/%m/%d %H:%M")
-            .to_string(),
-        None => "--".into(),
-    }
-}
-
 /// Older proxies only record the selected account in the event log.
 fn last_selected_account(
     path: &Path,
@@ -713,18 +671,4 @@ fn last_selected_account(
         }
     }
     active
-}
-
-fn format_account_added_date(added_at_unix_milliseconds: u64) -> String {
-    let added_at_unix_seconds = (added_at_unix_milliseconds / 1000) as i64;
-    let Ok(added_at) = time::OffsetDateTime::from_unix_timestamp(added_at_unix_seconds) else {
-        return added_at_unix_milliseconds.to_string();
-    };
-    let Ok(date_format) = time::format_description::parse_borrowed::<2>("[year]-[month]-[day]")
-    else {
-        return added_at_unix_milliseconds.to_string();
-    };
-    added_at
-        .format(&date_format)
-        .unwrap_or_else(|_| added_at_unix_milliseconds.to_string())
 }

@@ -1,3 +1,4 @@
+mod account_common;
 pub mod anthropic;
 pub mod codex;
 pub mod cursor;

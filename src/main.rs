@@ -4,7 +4,7 @@ use claude_code_proxy::{
     config, logging,
     monitor::MonitorHandle,
     paths,
-    providers::anthropic::accounts_cli,
+    providers::{anthropic::accounts_cli, codex::accounts as codex_accounts},
     registry::{ANTHROPIC_STYLE_ALIASES, Registry},
     server::{self, ProxyMode, ServerConfig},
     tui::{self, MonitorExit, MonitorUiConfig},
@@ -84,8 +84,16 @@ enum Commands {
 enum CodexCommand {
     #[command(flatten)]
     Provider(ProviderGroup),
+    /// Manage named Codex CLI logins, priority and usage
+    Accounts {
+        #[command(subcommand)]
+        command: codex_accounts::AccountsCommand,
+    },
     /// Start the local proxy using just the current Codex login
     Serve {
+        /// Use this registered account for the lifetime of the listener
+        #[arg(long)]
+        account: Option<String>,
         #[arg(long, default_value_t = DEFAULT_CODEX_CLI_PORT, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
         #[arg(long = "no-monitor", action = ArgAction::SetTrue)]
@@ -161,7 +169,13 @@ fn main() -> Result<()> {
         }
         Commands::Codex { command } => match command {
             CodexCommand::Provider(group) => run_provider_cli("codex", group),
-            CodexCommand::Serve { port, no_monitor } => {
+            CodexCommand::Accounts { command } => command.run(),
+            CodexCommand::Serve {
+                port,
+                no_monitor,
+                account,
+            } => {
+                codex_accounts::select_for_listener(account.as_deref())?;
                 start_proxy(ProxyMode::CodexOnly, port, no_monitor)
             }
             CodexCommand::Profile { port } => print_codex_profile(port),

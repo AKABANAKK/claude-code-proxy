@@ -54,11 +54,15 @@ impl<S: AuthStorage<StoredAuth>> CodexTokenStore<S> {
 /// tokens.id_token, any future keys) are preserved untouched.
 pub struct CodexCliAuthStore {
     path: PathBuf,
+    identity: Option<String>,
 }
 
 impl CodexCliAuthStore {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            identity: None,
+        }
     }
 }
 
@@ -112,15 +116,28 @@ impl AuthStorage<StoredAuth> for CodexCliAuthStore {
         // short validity window so a genuinely stale token surfaces as a 401 (handled by
         // force_refresh) rather than being trusted indefinitely.
         let expires = token_exp_ms(&access).unwrap_or_else(|| now_ms() + 3_600_000);
-        Ok(Some(StoredAuth {
+        let auth = StoredAuth {
             access,
             refresh,
             expires,
             account_id,
-        }))
+        };
+        if let Some(expected) = &self.identity {
+            anyhow::ensure!(
+                &super::super::accounts::fingerprint(&auth)? == expected,
+                "Registered Codex login changed"
+            );
+        }
+        Ok(Some(auth))
     }
 
     fn save(&self, value: StoredAuth) -> Result<(), anyhow::Error> {
+        if let Some(expected) = &self.identity {
+            anyhow::ensure!(
+                self.load()?.is_some() && &super::super::accounts::fingerprint(&value)? == expected,
+                "Registered Codex login changed"
+            );
+        }
         // Re-read so fields the proxy does not own survive the write.
         let mut doc: serde_json::Value = match std::fs::read(&self.path) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::json!({})),
@@ -181,6 +198,12 @@ pub fn codex_auth_file() -> PathBuf {
 }
 
 pub fn file_store() -> CodexTokenStore<DefaultCodexAuthStore> {
+    if let Some((path, identity)) = super::super::accounts::selected_login() {
+        return CodexTokenStore::new(CodexCliAuthStore {
+            path,
+            identity: Some(identity),
+        });
+    }
     CodexTokenStore::new(CodexCliAuthStore::new(codex_auth_file()))
 }
 

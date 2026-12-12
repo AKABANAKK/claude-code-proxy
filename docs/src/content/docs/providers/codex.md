@@ -44,6 +44,18 @@ codex -p ccp resume --last
 - `/compact` uses remote compaction v2 over Responses. The CLI manages conversation history, tool results and `previous_response_id`. No Claude Code continuation or compaction flags are required.
 - To use the regular multi-provider listener, start `CCP_CODEX_RESPONSES_API=1 claude-code-proxy serve` and generate the profile with `claude-code-proxy codex profile --port 18765` for its default port. Keep this unauthenticated listener on loopback.
 
+## Named logins
+
+Use `claude-code-proxy codex accounts add personal --current` to register an existing login. To sign in separately, run `claude-code-proxy codex accounts add work`. The proxy creates an isolated Codex home for the new sign-in.
+
+```sh
+claude-code-proxy codex accounts update
+claude-code-proxy codex accounts list priority:desc
+claude-code-proxy codex serve --account personal
+```
+
+Each dedicated listener uses one account throughout its lifetime. See [Codex accounts](/reference/command-reference/#codex-accounts) for priority, available usage, sorting and removal.
+
 ## Models and fast mode
 
 Select GPT-6.3 Astra with `ANTHROPIC_MODEL=gpt-6.3-astra` for standard service or `ANTHROPIC_MODEL=gpt-6.3-astra-fast` for priority. Both IDs are built in and use Responses Lite by default.
