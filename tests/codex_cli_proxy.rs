@@ -246,9 +246,22 @@ async fn one_upstream_websocket_preserves_deltas_tools_compaction_and_errors() {
             .await
             .unwrap();
         assert_eq!(receive(&mut server).await, follow_up);
+        let started = json!({"type":"response.created","response":{"id":"resp_2"}});
+        server
+            .send(Message::Text(started.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(receive(&mut client).await, started);
+        let interrupt = json!({"type":"response.interrupt","response_id":"resp_2","mode":"discard_partial_items"});
+        client
+            .send(Message::Text(interrupt.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(receive(&mut server).await, interrupt);
         for event in [
             json!({"type":"response.output_text.delta","delta":"ok"}),
             json!({"type":"response.completed","response":{"id":"resp_2","usage":{"input_tokens":17,"output_tokens":2}}}),
+            json!({"type":"response.interrupt.accepted","response_id":"resp_2"}),
         ] {
             server.send(Message::Text(event.to_string())).await.unwrap();
             assert_eq!(receive(&mut client).await, event);

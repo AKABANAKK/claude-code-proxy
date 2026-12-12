@@ -285,7 +285,9 @@ impl Relay {
         let mut body: Value = serde_json::from_str(&text).map_err(|_| (400, "Invalid JSON"))?;
         match body["type"].as_str() {
             Some("response.create") if self.active.is_none() => (),
-            Some("response.cancel") if self.active.is_some() => {
+            // A completion may cross an interrupt in flight. Let the upstream
+            // socket acknowledge the response ID even after a terminal event.
+            Some("response.interrupt" | "response.cancel") => {
                 if let Some(peer) = &mut self.peer {
                     return send_frame(&mut peer.socket, Message::Text(text)).await;
                 }
