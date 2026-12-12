@@ -2,48 +2,14 @@
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use std::fmt;
-use std::path::{Path, PathBuf};
-use std::str::FromStr;
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::auth::{AuthStorage, FileAuthStore};
 use crate::paths;
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(try_from = "u8")]
-pub struct AccountPriority(u8);
-
-const PRIORITY_RANGE_ERROR: &str = "priority must be an integer from 0 to 100";
-
-impl TryFrom<u8> for AccountPriority {
-    type Error = &'static str;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        if value <= 100 {
-            Ok(Self(value))
-        } else {
-            Err(PRIORITY_RANGE_ERROR)
-        }
-    }
-}
-
-impl FromStr for AccountPriority {
-    type Err = &'static str;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        value
-            .parse::<u8>()
-            .map_err(|_| PRIORITY_RANGE_ERROR)?
-            .try_into()
-    }
-}
-
-impl fmt::Display for AccountPriority {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
+pub use crate::providers::account_common::AccountPriority;
+use crate::providers::account_common::lock_registry;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -162,20 +128,6 @@ pub fn file_store() -> AnthropicAccountStore<impl AuthStorage<StoredAnthropicAcc
         store: AccountFileStorage(FileAuthStore::new(file.clone(), file)),
         lock_path: Some(path.with_extension("lock")),
     }
-}
-
-fn lock_registry(path: &Path) -> anyhow::Result<std::fs::File> {
-    std::fs::create_dir_all(path.parent().context("Missing Claude registry directory")?)?;
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let lock = options.open(path)?;
-    lock.lock()?;
-    Ok(lock)
 }
 
 /// Unlike the shared single-credential store, a malformed registry must not become an

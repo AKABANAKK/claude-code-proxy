@@ -111,6 +111,25 @@ Responses, standalone web search, and remote compaction v2. Only Codex starts
 in this mode. See the [Codex guide](docs/src/content/docs/providers/codex.md)
 for profile support and how to use the regular `serve` command instead.
 
+### Named Codex accounts
+
+Link your current Codex CLI login in place. To add another account, run
+`accounts add` without `--current` and complete the separate sign-in.
+
+```sh
+claude-code-proxy codex accounts add personal --current
+claude-code-proxy codex accounts add work --priority 80
+claude-code-proxy codex accounts update
+claude-code-proxy codex accounts list
+claude-code-proxy codex accounts set-priority personal 100
+```
+
+`claude-code-proxy codex serve --account personal` selects a login for the
+life of the listener. Without `--account`, the dedicated listener uses the
+registered account order at startup. Priority edits take effect at the next
+start. See [Codex accounts](docs/src/content/docs/reference/command-reference.md#codex-accounts)
+for storage, usage and removal.
+
 ## Claude and Codex on one proxy
 
 `claude-*` models and the `opus`, `sonnet`, and `haiku` aliases are relayed to

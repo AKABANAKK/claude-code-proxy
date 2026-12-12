@@ -36,7 +36,7 @@ pub struct TokenResponse {
     pub expires_in: Option<u64>,
 }
 
-fn decode_jwt_payload(token: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_jwt_payload(token: &str) -> Option<Vec<u8>> {
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 {
         return None;
