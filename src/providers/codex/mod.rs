@@ -2825,6 +2825,12 @@ mod tests {
             ),
             ("gpt-6.2-astra", "gpt-6.2-astra", None),
             ("gpt-6.2-sol", "gpt-6.2-sol", None),
+            ("gpt-6.3-astra", "gpt-6.3-astra", None),
+            (
+                "gpt-6.3-astra-fast",
+                "gpt-6.3-astra",
+                Some(ServiceTier::Priority),
+            ),
         ] {
             for hosted_search in [false, true] {
                 let tools = if hosted_search {
