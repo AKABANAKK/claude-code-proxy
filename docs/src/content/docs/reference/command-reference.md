@@ -115,24 +115,24 @@ claude-code-proxy codex accounts remove <name>
 
 ### List and update usage
 
-`list` reads local state. `update` starts the installed Codex CLI app server for each login in sequence and uses [account/rateLimits/read](https://developers.openai.com/codex/app-server/) to refresh its usage. It preserves the most recent snapshot on failure and reports which updates failed. Codex rate-limit events also refresh the active login's snapshot during native Responses streams.
+`list` reads local state. `update` starts the installed Codex CLI app server for each login in sequence and uses [account/rateLimits/read](https://developers.openai.com/codex/app-server/) to refresh weekly usage. It preserves the most recent snapshot on failure and marks failed updates in the table. Codex rate-limit events that include weekly usage also refresh the active login's snapshot during native Responses streams.
 
 | Column | Meaning |
 | --- | --- |
 | `name` | Registered name |
-| `status` | Active, available, unobserved, waiting for reset, or invalid login |
+| `status` | Active, available, unobserved, waiting for reset, invalid login, or update failed |
 | `priority` | Startup preference |
-| `available_at` | Latest reset among exhausted windows, or current availability |
-| `5h`, `7d` | Used percentage and local reset time for each reported duration |
+| `available_at` | Weekly reset time if exhausted, or current availability |
+| `7d` | Weekly usage percentage and local reset time |
 | `added_at` | Registration date |
 
-For example, `claude-code-proxy codex accounts list 7d:desc` sorts by weekly usage. Missing windows display `--`. An asterisk marks a value whose reset time has passed. Column sorts keep accounts with confirmed capacity first.
+For example, `claude-code-proxy codex accounts list 7d:desc` sorts by weekly usage. Missing weekly usage displays `--`. An asterisk marks a value whose reset time has passed. Column sorts keep accounts with confirmed capacity first.
 
 ### Start with a named account
 
 `claude-code-proxy codex serve --account personal` uses the named login. Without an explicit name, `CCP_CODEX_AUTH_FILE` takes precedence, followed by the registry. With no registrations the proxy uses the current Codex CLI login.
 
-The default order puts accounts with observed capacity first, then accounts without recent observations, then accounts waiting for reset. Within an available group, higher priority comes first, then higher weekly usage, then registration order. A window counts as exhausted at 100%. Invalid logins are skipped.
+The default order puts accounts with observed weekly capacity first, then accounts without recent weekly observations, then accounts waiting for the weekly reset. Within an available group, higher priority comes first, then higher weekly usage, then registration order. Only weekly usage counts toward the 100% threshold. Invalid logins are skipped.
 
 The listener chooses once at startup. A priority edit affects the next start. Requests, tool results, search and compaction stay with that login, including when the account hits its limit. The normal `serve` command and `codex auth status` continue to use the regular Codex CLI credential path.
 

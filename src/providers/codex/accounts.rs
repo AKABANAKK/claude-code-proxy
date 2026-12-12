@@ -41,13 +41,13 @@ pub enum AccountsCommand {
         name: String,
         priority: AccountPriority,
     },
-    /// Show accounts, observed usage and reset times
+    /// Show accounts, weekly usage and reset times
     List {
-        /// Sort by name, status, priority, available_at, 5h, 7d or added_at
+        /// Sort by name, status, priority, available_at, 7d or added_at
         #[arg(value_name = "COLUMN:asc|desc")]
         sort: Option<listing::Sort>,
     },
-    /// Read current Codex usage limits for each login and show the updated list
+    /// Read weekly Codex usage for each login and show the updated list
     Update,
     /// Unregister a login. Linked Codex homes are preserved.
     Remove { name: String },
@@ -242,15 +242,15 @@ fn add(
                 priority,
                 added_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64,
             });
-            Ok(accounts.len())
+            Ok(())
         })
     })();
     if result.is_err() && linked_home.is_none() {
         // Only this invocation's newly allocated directory is eligible for cleanup.
         let _ = fs::remove_dir_all(&managed);
     }
-    let count = result?;
-    println!("Registered account {name} ({count} accounts)");
+    result?;
+    println!("Codex account registered");
     Ok(())
 }
 
@@ -321,25 +321,25 @@ impl AccountsCommand {
                 println!("Removed account {name}");
                 Ok(())
             }
-            Self::List { sort } => listing::list(registry()?.accounts, sort),
+            Self::List { sort } => listing::list(registry()?.accounts, sort, &[]),
             Self::Update => {
                 let accounts = registry()?.accounts;
-                let mut failed = 0;
+                let mut failed = Vec::new();
                 if !accounts.is_empty() {
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()?;
                     for account in &accounts {
-                        if let Err(error) = runtime.block_on(usage::refresh(account)) {
-                            eprintln!("Cannot update usage for {}: {error}", account.name);
-                            failed += 1;
+                        // Keep login names and underlying authentication/RPC errors out of stderr.
+                        if runtime.block_on(usage::refresh(account)).is_err() {
+                            failed.push(account.id.clone());
                         }
                     }
                 }
-                listing::list(accounts, None)?;
+                listing::list(accounts, None, &failed)?;
                 ensure!(
-                    failed == 0,
-                    "Failed to update usage for {failed} Codex accounts"
+                    failed.is_empty(),
+                    "Some Codex usage updates failed. Check the marked logins and Codex CLI availability."
                 );
                 Ok(())
             }

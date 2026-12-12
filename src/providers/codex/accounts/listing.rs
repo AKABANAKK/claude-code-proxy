@@ -1,7 +1,4 @@
-use super::{
-    Account, now_seconds,
-    usage::{Usage, Window},
-};
+use super::{Account, now_seconds, usage::Usage};
 use crate::providers::account_common::{
     compare_sort_values, format_account_added_date, format_local_date, print_table,
 };
@@ -9,12 +6,11 @@ use anyhow::{Context, Result};
 use jiff::tz::TimeZone;
 use std::{cmp::Ordering, str::FromStr};
 
-const COLUMNS: [&str; 7] = [
+const COLUMNS: [&str; 6] = [
     "name",
     "status",
     "priority",
     "available_at",
-    "5h",
     "7d",
     "added_at",
 ];
@@ -61,22 +57,12 @@ struct Row {
 }
 
 fn availability(usage: &Usage, now: u64) -> Availability {
-    let mut status = Availability::Unobserved;
-    for w in [usage.short, usage.weekly].into_iter().flatten() {
-        if w.reset.is_some_and(|at| at <= now) {
-            continue;
-        }
-        if w.percent >= 100.0 {
-            let until = w.reset.unwrap_or(u64::MAX);
-            status = match status {
-                Availability::Waiting(other) => Availability::Waiting(other.max(until)),
-                _ => Availability::Waiting(until),
-            };
-        } else if status == Availability::Unobserved {
-            status = Availability::Ready;
-        }
+    match usage.weekly {
+        None => Availability::Unobserved,
+        Some(w) if w.reset.is_some_and(|at| at <= now) => Availability::Unobserved,
+        Some(w) if w.percent >= 100.0 => Availability::Waiting(w.reset.unwrap_or(u64::MAX)),
+        Some(_) => Availability::Ready,
     }
-    status
 }
 
 impl Row {
@@ -131,11 +117,6 @@ impl Row {
                     d,
                 ),
                 "available_at" => compare_sort_values(self.reset(), other.reset(), d),
-                "5h" => compare_sort_values(
-                    self.usage.short.map(|w| w.percent),
-                    other.usage.short.map(|w| w.percent),
-                    d,
-                ),
                 "7d" => compare_sort_values(
                     self.usage.weekly.map(|w| w.percent),
                     other.usage.weekly.map(|w| w.percent),
@@ -158,8 +139,8 @@ impl Row {
         }
     }
 
-    fn display(&self, index: usize, now: u64, zone: &TimeZone) -> [String; 7] {
-        let window = |w: Option<Window>| match w {
+    fn display(&self, index: usize, now: u64, zone: &TimeZone) -> [String; COLUMNS.len()] {
+        let weekly = match self.usage.weekly {
             Some(w) => {
                 let stale = if w.reset.is_some_and(|ts| ts <= now) {
                     "*"
@@ -186,8 +167,7 @@ impl Row {
             format!("[{}]", self.status),
             self.account.priority.to_string(),
             available,
-            window(self.usage.short),
-            window(self.usage.weekly),
+            weekly,
             format_account_added_date(self.account.added_at),
         ]
     }
@@ -204,7 +184,7 @@ pub(super) fn preferred(accounts: Vec<Account>) -> Result<Account> {
         .context("No registered Codex login is valid. Check codex accounts list.")
 }
 
-pub(super) fn list(accounts: Vec<Account>, sort: Option<Sort>) -> Result<()> {
+pub(super) fn list(accounts: Vec<Account>, sort: Option<Sort>, failed: &[String]) -> Result<()> {
     if accounts.is_empty() {
         println!("No Codex accounts registered");
         return Ok(());
@@ -212,7 +192,16 @@ pub(super) fn list(accounts: Vec<Account>, sort: Option<Sort>) -> Result<()> {
     let mut rows = vec![COLUMNS.map(str::to_owned)];
     let now = now_seconds();
     let zone = TimeZone::system();
-    let mut entries: Vec<_> = accounts.into_iter().map(|a| Row::new(a, now)).collect();
+    let mut entries: Vec<_> = accounts
+        .into_iter()
+        .map(|a| {
+            let mut row = Row::new(a, now);
+            if failed.contains(&row.account.id) && row.availability != Availability::Invalid {
+                row.status = "更新失敗";
+            }
+            row
+        })
+        .collect();
     entries.sort_by(|a, b| a.compare(b, sort));
     rows.extend(
         entries
@@ -226,26 +215,23 @@ pub(super) fn list(accounts: Vec<Account>, sort: Option<Sort>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::usage::Window;
     use super::*;
+
     #[test]
-    fn capacity_and_reset_use_both_windows() {
+    fn capacity_and_reset_use_only_weekly_usage() {
         let mut usage = Usage {
-            short: Some(Window {
-                percent: 99.9,
-                reset: Some(10),
-            }),
             weekly: None,
             observed_at: 1,
         };
-        assert!(availability(&usage, 1) == Availability::Ready);
-        usage.short.as_mut().unwrap().percent = 100.0;
-        assert!(availability(&usage, 1) == Availability::Waiting(10));
+        assert!(availability(&usage, 1) == Availability::Unobserved);
         usage.weekly = Some(Window {
-            percent: 100.0,
+            percent: 99.9,
             reset: Some(40),
         });
+        assert!(availability(&usage, 1) == Availability::Ready);
+        usage.weekly.as_mut().unwrap().percent = 100.0;
         assert!(availability(&usage, 1) == Availability::Waiting(40));
-        assert!(availability(&usage, 11) == Availability::Waiting(40));
         assert!(availability(&usage, 40) == Availability::Unobserved);
     }
 }

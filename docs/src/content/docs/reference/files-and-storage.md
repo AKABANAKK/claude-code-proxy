@@ -27,7 +27,7 @@ Codex uses the file created by `codex login`. The proxy looks up `CCP_CODEX_AUTH
 
 For named Codex logins, `<configuration-root>/codex/accounts.json` stores names, registration IDs, login identity hashes, priorities, dates and linked home paths. It contains no OAuth tokens. A new sign-in managed by the proxy lives in `<configuration-root>/codex/accounts/<id>/auth.json`. Linked homes keep their existing files and are preserved when unregistered.
 
-`<state-root>/codex/accounts/<id>.json` stores observed usage and reset times. An operating-system lock marks an active login while the dedicated listener is alive. See [Codex accounts](/reference/command-reference/#codex-accounts) for available commands.
+`<state-root>/codex/accounts/<id>.json` stores observed weekly usage and its reset time. An operating-system lock marks an active login while the dedicated listener is alive. See [Codex accounts](/reference/command-reference/#codex-accounts) for available commands.
 
 Cursor uses the `claude-code-proxy.cursor` Keychain service on macOS.
 

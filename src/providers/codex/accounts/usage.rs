@@ -19,42 +19,42 @@ pub(super) struct Window {
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Usage {
-    pub short: Option<Window>,
     pub weekly: Option<Window>,
     pub observed_at: u64,
 }
 
 impl Usage {
     fn parse(limits: &Value) -> Option<Self> {
-        let mut usage = Self {
-            observed_at: now_seconds(),
-            ..Self::default()
-        };
+        let mut reported = false;
+        let mut weekly = None;
         for value in [&limits["primary"], &limits["secondary"]] {
-            let Some(percent) = value
-                .get("usedPercent")
-                .or_else(|| value.get("used_percent"))
-                .and_then(Value::as_f64)
-                .filter(|p| p.is_finite() && *p >= 0.0)
+            let Some(minutes) = value
+                .get("windowDurationMins")
+                .or_else(|| value.get("window_minutes"))
+                .and_then(Value::as_u64)
             else {
                 continue;
             };
+            reported = true;
+            if minutes != 10_080 {
+                continue;
+            }
+            let percent = value
+                .get("usedPercent")
+                .or_else(|| value.get("used_percent"))
+                .and_then(Value::as_f64)
+                .filter(|p| p.is_finite() && *p >= 0.0)?;
             let reset = value
                 .get("resetsAt")
                 .or_else(|| value.get("reset_at"))
                 .and_then(Value::as_u64);
-            let window = Some(Window { percent, reset });
-            match value
-                .get("windowDurationMins")
-                .or_else(|| value.get("window_minutes"))
-                .and_then(Value::as_u64)
-            {
-                Some(300) => usage.short = window,
-                Some(10080) => usage.weekly = window,
-                _ => (),
-            }
+            weekly = Some(Window { percent, reset });
+            break;
         }
-        (usage.short.is_some() || usage.weekly.is_some()).then_some(usage)
+        reported.then(|| Self {
+            weekly,
+            observed_at: now_seconds(),
+        })
     }
 
     pub(super) fn read(account: &Account) -> Self {
@@ -73,11 +73,8 @@ pub(super) fn observe(account: &Account, event: &Value) {
     if event["limit_id"].as_str().is_some_and(|id| id != "codex") {
         return;
     }
-    if let Some(mut usage) = Usage::parse(&event["rate_limits"]) {
-        // Stream events can update one window without repeating the other.
-        let previous = Usage::read(account);
-        usage.short = usage.short.or(previous.short);
-        usage.weekly = usage.weekly.or(previous.weekly);
+    // Unlike a full RPC snapshot, a partial event may omit the weekly limit.
+    if let Some(usage) = Usage::parse(&event["rate_limits"]).filter(|u| u.weekly.is_some()) {
         let _ = usage.save(account);
     }
 }
@@ -124,7 +121,7 @@ pub(super) async fn refresh(account: &Account) -> Result<()> {
                 let limits = result
                     .pointer("/rateLimitsByLimitId/codex")
                     .unwrap_or(&result["rateLimits"]);
-                return Usage::parse(limits).context("No five-hour or weekly Codex usage reported");
+                return Usage::parse(limits).context("No valid Codex usage reported");
             }
         }
         anyhow::bail!("Codex ended without reporting usage")
@@ -142,18 +139,35 @@ pub(super) async fn refresh(account: &Account) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn a_weekly_only_plan_is_never_labeled_five_hour() {
+    fn reads_only_the_weekly_window_in_either_position() {
         let usage = Usage::parse(
             &json!({"primary":{"usedPercent":22, "windowDurationMins":10080, "resetsAt":100}}),
         )
         .unwrap();
-        assert!(usage.short.is_none());
         assert_eq!(usage.weekly.unwrap().percent, 22.0);
-        let usage=Usage::parse(&json!({"primary":{"window_minutes":300,"used_percent":7,"reset_at":123},"secondary":{"used_percent":95,"window_minutes":10080}})).unwrap();
-        assert_eq!(usage.short.unwrap().reset, Some(123));
+        let usage = Usage::parse(&json!({
+            "primary":{"window_minutes":300,"used_percent":100,"reset_at":123},
+            "secondary":{"used_percent":95,"window_minutes":10080,"reset_at":456}
+        }))
+        .unwrap();
+        assert_eq!(usage.weekly.unwrap().reset, Some(456));
         assert_eq!(usage.weekly.unwrap().percent, 95.0);
-        assert!(
-            Usage::parse(&json!({"primary":{"windowDurationMins":15,"usedPercent":20}})).is_none()
-        );
+        let short_only =
+            Usage::parse(&json!({"primary":{"windowDurationMins":300,"usedPercent":100}})).unwrap();
+        assert!(short_only.weekly.is_none());
+        assert!(Usage::parse(&json!({})).is_none());
+        assert!(Usage::parse(&json!({"primary":{"windowDurationMins":10080}})).is_none());
+    }
+
+    #[test]
+    fn ignores_legacy_short_usage_and_drops_it_on_save() {
+        let usage: Usage = serde_json::from_value(json!({
+            "short": {"percent":100, "reset":4102444800_u64},
+            "weekly": null,
+            "observed_at":1
+        }))
+        .unwrap();
+        assert!(usage.weekly.is_none());
+        assert!(serde_json::to_value(usage).unwrap().get("short").is_none());
     }
 }

@@ -54,6 +54,10 @@ impl Homes {
 
     fn run(&self, args: &[&str], ok: bool) -> String {
         let result = self.cmd().arg("accounts").args(args).output().unwrap();
+        if args[0] == "update" {
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(!stderr.contains("device") && !stderr.contains("one"));
+        }
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&result.stdout),
@@ -107,6 +111,10 @@ fn names_priority_permissions_duplicate_login_and_linked_removal() {
     h.run(&["set-priority", "one", "100"], true);
     assert!(h.run(&["list"], true).contains("1. one"));
     h.run(&["list", "missing:asc"], false);
+    for sort in ["5h:asc", "5h:desc"] {
+        h.run(&["list", sort], false);
+    }
+    assert!(!h.run(&["list", "--help"], true).contains("5h"));
     h.run(&["set-priority", "missing", "32"], false);
     h.run(&["remove", "one"], true);
     assert_eq!(original, fs::read(h.path("first/auth.json")).unwrap());
@@ -157,22 +165,34 @@ app-server)
 esac
 "#,
     );
-    h.run(&["add", "one", "--current"], true);
+    assert_eq!(
+        h.run(&["add", "one", "--current"], true).trim(),
+        "Codex account registered"
+    );
     h.run(
         &["add", "device", "--device-auth", "--priority", "100"],
         true,
     );
     let updated = h.run(&["update"], true);
     assert!(
-        updated.contains("1. one") && updated.contains("18.0%"),
+        updated.contains("1. device") && updated.contains("98.0%"),
         "{updated}"
     );
-    assert!(
-        updated.contains("リセット待ち") && updated.contains("100.0%") && updated.contains("98.0%")
-    );
+    assert!(updated.contains("2. one") && updated.contains("18.0%"));
+    assert!(!updated.contains("リセット待ち") && !updated.contains("100.0%"));
+    assert!(updated.contains("7d") && !updated.contains("5h"));
+    assert!(h.run(&["list", "7d:asc"], true).contains("1. one"));
+    for file in fs::read_dir(h.path("state/claude-code-proxy/codex/accounts")).unwrap() {
+        let path = file.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            let saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert!(saved["weekly"].is_object() && saved.get("short").is_none());
+        }
+    }
     assert_eq!(first, fs::read(h.path("first/auth.json")).unwrap());
     install_codex(h.0.path(), "exit 1");
-    h.run(&["update"], false);
+    let update_failure = h.run(&["update"], false);
+    assert!(update_failure.contains("更新失敗") && update_failure.contains("18.0%"));
     assert!(h.run(&["list", "7d:desc"], true).contains("18.0%"));
     h.run(&["add", "cancelled"], false);
     h.run(&["remove", "device"], true);
