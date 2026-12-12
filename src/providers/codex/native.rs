@@ -53,8 +53,12 @@ impl CodexNativeBackend {
         &self,
         ctx: &RequestContext,
         lite: bool,
+        login: Option<&super::accounts::Login>,
     ) -> Result<super::websocket::CodexWebSocketStream, CodexError> {
-        self.client.connect_native_websocket(ctx, lite).await
+        login
+            .map_or(&self.client, |selected| selected.client())
+            .connect_native_websocket(ctx, lite)
+            .await
     }
 
     pub async fn handle(&self, mut body: Value, ctx: RequestContext) -> Response {
@@ -271,7 +275,11 @@ fn passthrough_response(
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.starts_with("text/event-stream"));
     let outcome = NativeResponseOutcome::default();
-    let observer = NativeResponseObserver::new(ctx, is_sse, outcome.clone());
+    let mut observer = NativeResponseObserver::new(ctx, is_sse, outcome.clone());
+    observer.login = upstream
+        .extensions()
+        .get::<Arc<super::accounts::Login>>()
+        .cloned();
     let state = Some(NativeBodyState {
         stream: Box::pin(upstream.bytes_stream()),
         observer,
@@ -348,6 +356,7 @@ struct NativeBodyState {
 }
 
 pub(crate) struct NativeResponseObserver {
+    login: Option<Arc<super::accounts::Login>>,
     ctx: RequestContext,
     is_sse: bool,
     generation_started: bool,
@@ -390,6 +399,7 @@ impl NativeResponseObserver {
 
     fn new(ctx: RequestContext, is_sse: bool, outcome: NativeResponseOutcome) -> Self {
         Self {
+            login: None,
             ctx,
             is_sse,
             generation_started: false,
@@ -500,8 +510,11 @@ impl NativeResponseObserver {
     }
 
     fn record_event(&mut self, event: Option<&str>, value: Value) {
-        if value["type"] == "codex.rate_limits" {
-            super::accounts::observe_limits(&value);
+        if let Some(login) = &self.login {
+            login.observe(
+                &value,
+                super::events::classify_event_failure(&value).as_ref(),
+            );
         }
         self.update_usage(&value);
         self.update_outcome(&value);

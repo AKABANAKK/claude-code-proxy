@@ -21,6 +21,10 @@ pub(super) struct Window {
 pub(super) struct Usage {
     pub weekly: Option<Window>,
     pub observed_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_until: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub invalid: bool,
 }
 
 impl Usage {
@@ -31,6 +35,7 @@ impl Usage {
             let Some(minutes) = value
                 .get("windowDurationMins")
                 .or_else(|| value.get("window_minutes"))
+                .or_else(|| value.get("window_duration_mins"))
                 .and_then(Value::as_u64)
             else {
                 continue;
@@ -47,13 +52,20 @@ impl Usage {
             let reset = value
                 .get("resetsAt")
                 .or_else(|| value.get("reset_at"))
-                .and_then(Value::as_u64);
+                .or_else(|| value.get("resets_at"))
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    value["reset_after_seconds"]
+                        .as_u64()
+                        .map(|s| now_seconds().saturating_add(s))
+                });
             weekly = Some(Window { percent, reset });
             break;
         }
         reported.then(|| Self {
             weekly,
             observed_at: now_seconds(),
+            ..Self::default()
         })
     }
 
@@ -69,13 +81,84 @@ impl Usage {
     }
 }
 
+// Merge only fields present in this response. A late event from a concurrent
+// turn must not clear an existing retry deadline or authentication failure.
+fn update(account: &Account, change: impl FnOnce(&mut Usage)) {
+    let Ok(_lock) = super::lock_registry(&account.state_file("lock")) else {
+        return;
+    };
+    let mut usage = Usage::read(account);
+    change(&mut usage);
+    let _ = usage.save(account);
+}
+
+fn record_window(account: &Account, window: Window) {
+    update(account, |usage| {
+        usage.weekly = Some(window);
+        usage.observed_at = now_seconds();
+    });
+}
+
 pub(super) fn observe(account: &Account, event: &Value) {
     if event["limit_id"].as_str().is_some_and(|id| id != "codex") {
         return;
     }
-    // Unlike a full RPC snapshot, a partial event may omit the weekly limit.
-    if let Some(usage) = Usage::parse(&event["rate_limits"]).filter(|u| u.weekly.is_some()) {
-        let _ = usage.save(account);
+    if let Some(window) = Usage::parse(&event["rate_limits"]).and_then(|u| u.weekly) {
+        record_window(account, window);
+    }
+}
+
+pub(super) fn observe_headers(account: &Account, status: u16, headers: &http::HeaderMap) {
+    for slot in ["primary", "secondary"] {
+        let value = |key: &str| headers.get(format!("x-codex-{slot}-{key}"))?.to_str().ok();
+        if value("window-minutes") != Some("10080") {
+            continue;
+        }
+        if let Some(percent) = value("used-percent")
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+        {
+            let reset = value("reset-at").and_then(|v| v.parse().ok()).or_else(|| {
+                value("reset-after-seconds")?
+                    .parse()
+                    .ok()
+                    .map(|d| now_seconds().saturating_add(d))
+            });
+            record_window(account, Window { percent, reset });
+            break;
+        }
+    }
+    let retry = headers
+        .get(http::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok());
+    rejection(account, status, retry, None);
+}
+
+pub(super) fn rejection(account: &Account, status: u16, retry: Option<&str>, reset: Option<u64>) {
+    if status == 401 {
+        update(account, |u| u.invalid = true);
+    } else if status == 429 {
+        let now = now_seconds();
+        let deadline = retry
+            .and_then(|v| {
+                v.trim()
+                    .parse::<u64>()
+                    .ok()
+                    .map(|seconds| now.saturating_add(seconds))
+                    .or_else(|| {
+                        Some(
+                            httpdate::parse_http_date(v)
+                                .ok()?
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .ok()?
+                                .as_secs(),
+                        )
+                    })
+            })
+            .max(reset);
+        if let Some(at) = deadline.filter(|t| *t > now) {
+            update(account, |u| u.retry_until = u.retry_until.max(Some(at)));
+        }
     }
 }
 
@@ -132,6 +215,7 @@ pub(super) async fn refresh(account: &Account) -> Result<()> {
     }
     let usage = result.context("Timed out waiting for Codex usage")??;
     account.check_login()?;
+    let _lock = super::lock_registry(&account.state_file("lock"))?;
     usage.save(account)
 }
 

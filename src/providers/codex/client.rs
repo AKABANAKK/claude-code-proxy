@@ -716,6 +716,7 @@ fn test_websocket_http_client() -> reqwest::Client {
         .expect("failed to create test WebSocket HTTP client")
 }
 
+#[derive(Clone, Copy)]
 enum NativeEndpoint {
     Responses { lite: bool, stream: bool },
     Search,
@@ -742,6 +743,12 @@ impl Default for CodexHttpClient {
 
 impl CodexHttpClient {
     pub fn new() -> Self {
+        Self::with_store(file_store())
+    }
+
+    pub(super) fn with_store(
+        store: super::auth::token_store::CodexTokenStore<DefaultCodexAuthStore>,
+    ) -> Self {
         let timeout_ms = config::codex_header_timeout_ms();
         let proxy_environment = ProxyEnvironment::from_env();
         Self {
@@ -753,7 +760,7 @@ impl CodexHttpClient {
             websocket_client: websocket_http_client(&proxy_environment),
             websocket_proxy_config: proxy_environment.websocket_proxy_config(),
             auto_http_fallback_enabled: true,
-            auth_manager: CodexAuthManager::new(file_store()),
+            auth_manager: CodexAuthManager::new(store),
             base_url: config::codex_base_url(CODEX_API_ENDPOINT),
             header_timeout_ms: timeout_ms,
             body_idle_timeout_ms: HTTP_RESPONSE_BODY_IDLE_TIMEOUT_MS,
@@ -1029,6 +1036,42 @@ impl CodexHttpClient {
     }
 
     async fn post_native_json(
+        &self,
+        body: &serde_json::Value,
+        ctx: &RequestContext,
+        endpoint: NativeEndpoint,
+    ) -> Result<reqwest::Response, CodexError> {
+        let mut attempts = super::accounts::Attempts::default();
+        let mut login = attempts.next().await?;
+        loop {
+            let client = login
+                .as_ref()
+                .map_or(self, |selected| selected.client().as_ref());
+            let result = client.post_native_attempt(body, ctx, endpoint).await;
+            let Some(selected) = login else { return result };
+            let mut response = result.inspect_err(|e| {
+                selected.rejection(e.status, e.retry_after.as_deref(), None);
+            })?;
+            selected.response(response.status().as_u16(), response.headers());
+            // Never replay generated output, transport failures or a continuation
+            // that only the original upstream connection could resolve.
+            if response.status() == http::StatusCode::TOO_MANY_REQUESTS {
+                let retry;
+                (response, retry) = inspect_quota_rejection(response, &selected).await;
+                if retry
+                    && body["previous_response_id"].is_null()
+                    && let Ok(Some(next)) = attempts.next().await
+                {
+                    login = Some(next);
+                    continue;
+                }
+            }
+            response.extensions_mut().insert(selected);
+            return Ok(response);
+        }
+    }
+
+    async fn post_native_attempt(
         &self,
         body: &serde_json::Value,
         ctx: &RequestContext,
@@ -2727,6 +2770,46 @@ async fn forward_codex_events(
             return;
         }
     }
+}
+
+// Some 429 responses carry a reset clock only in the error body. Inspect a
+// bounded prefix and restore it so the final rejection is returned verbatim.
+async fn inspect_quota_rejection(
+    response: reqwest::Response,
+    login: &super::accounts::Login,
+) -> (reqwest::Response, bool) {
+    use futures_util::{StreamExt, stream};
+    use http_body_util::BodyExt;
+
+    const ERROR_BYTES: usize = 64 * 1024;
+    let headers = response_headers(&response);
+    let (parts, body) = http::Response::<reqwest::Body>::from(response).into_parts();
+    let mut rest = body.into_data_stream();
+    let mut prefix = Vec::new();
+    let mut bytes = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while bytes.len() < ERROR_BYTES && prefix.len() < 256 {
+        let Ok(Some(chunk)) = tokio::time::timeout_at(deadline, rest.next()).await else {
+            break;
+        };
+        if let Ok(data) = &chunk {
+            bytes.extend_from_slice(&data[..data.len().min(ERROR_BYTES - bytes.len())]);
+        }
+        let failed = chunk.is_err();
+        prefix.push(chunk);
+        if failed {
+            break;
+        }
+    }
+    let retry = super::events::http_safety_block_message(&bytes).is_none();
+    if retry
+        && let Some(limit) = super::events::usage_limit_from_response(&bytes, &headers)
+        && limit.window != Some(CodexLimitWindow::FiveHour)
+    {
+        login.rejection(429, None, limit.resets_at);
+    }
+    let body = reqwest::Body::wrap_stream(stream::iter(prefix).chain(rest));
+    (http::Response::from_parts(parts, body).into(), retry)
 }
 
 fn response_headers(resp: &reqwest::Response) -> Vec<(String, String)> {

@@ -35,11 +35,11 @@ Plain mode continues collecting monitor history and supports separate dashboards
 ## `codex serve` and `codex profile`
 
 ```sh
-claude-code-proxy codex serve [--port <PORT>] [--no-monitor] [--account <NAME>]
+claude-code-proxy codex serve [--port <PORT>] [--no-monitor]
 claude-code-proxy codex profile [--port <PORT>]
 ```
 
-`codex serve` starts a loopback listener for the current Codex login. It initializes only Codex and enables the Responses API, including WebSockets and standalone search. Use `--no-monitor` for plain output.
+`codex serve` starts a loopback listener for registered logins or the current Codex login. It initializes only Codex and enables the Responses API, including WebSockets and standalone search. Use `--no-monitor` for plain output.
 
 `codex profile` prints TOML for a named Codex CLI provider. Both commands default to port `18766` independently of the regular listener's `PORT` and `config.json` port. Pass the same `--port` to both commands to override it. To attach a separate dashboard, run `claude-code-proxy monitor --url http://127.0.0.1:18766`. See [Use Codex CLI as the client](/providers/codex/#use-codex-cli-as-the-client) for setup.
 
@@ -121,20 +121,35 @@ claude-code-proxy codex accounts remove <name>
 | --- | --- |
 | `name` | Registered name |
 | `status` | Active, available, unobserved, waiting for reset, invalid login, or update failed |
-| `priority` | Startup preference |
+| `priority` | Routing priority |
 | `available_at` | Weekly reset time if exhausted, or current availability |
 | `7d` | Weekly usage percentage and local reset time |
 | `added_at` | Registration date |
 
 For example, `claude-code-proxy codex accounts list 7d:desc` sorts by weekly usage. Missing weekly usage displays `--`. An asterisk marks a value whose reset time has passed. Column sorts keep accounts with confirmed capacity first.
 
-### Start with a named account
+### Automatic account selection
 
-`claude-code-proxy codex serve --account personal` uses the named login. Without an explicit name, `CCP_CODEX_AUTH_FILE` takes precedence, followed by the registry. With no registrations the proxy uses the current Codex CLI login.
+Run `claude-code-proxy codex serve`. The dedicated listener checks registered
+accounts before each request or WebSocket turn. An explicit `CCP_CODEX_AUTH_FILE`
+still takes precedence. With no registrations at startup the listener uses the
+current Codex CLI login. The regular `serve` and `codex auth status` commands keep
+their existing credential paths.
 
-The default order puts accounts with observed weekly capacity first, then accounts without recent weekly observations, then accounts waiting for the weekly reset. Within an available group, higher priority comes first, then higher weekly usage, then registration order. Only weekly usage counts toward the 100% threshold. Invalid logins are skipped.
+Accounts with confirmed weekly capacity come first, then accounts without
+a current observation. The proxy chooses the highest priority in that group.
+At equal priority it chooses the highest weekly usage below 98% and continues
+using the selected account even if a peer's usage rises above it. Priority
+edits and `accounts update` take effect on the next request. Invalid logins and
+accounts waiting for a reset are skipped. Only weekly usage counts.
 
-The listener chooses once at startup. A priority edit affects the next start. Requests, tool results, search and compaction stay with that login, including when the account hits its limit. The normal `serve` command and `codex auth status` continue to use the regular Codex CLI credential path.
+At 98% or higher, the proxy waits until the weekly reset time. If that time
+is missing, the account becomes eligible for another check after 15 minutes.
+On HTTP 429 or a WebSocket quota rejection before output, the proxy can retry
+the request with another login. Each account gets at most one attempt.
+The proxy respects `Retry-After`. An HTTP request with a `previous_response_id`
+cannot be retried across logins. See [WebSocket continuations](/reference/http-api/)
+for how the CLI connection retains its history.
 
 ## Claude accounts
 

@@ -1,10 +1,12 @@
 //! Named, file-backed Codex logins. The registry holds references, never OAuth tokens.
 mod listing;
+mod routing;
+pub use routing::select_for_listener;
+pub(crate) use routing::{Attempts, Login};
 mod usage;
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
@@ -32,11 +34,11 @@ pub enum AccountsCommand {
         /// Request a device code for a new login
         #[arg(long)]
         device_auth: bool,
-        /// Startup priority from 0 to 100. Higher values are preferred.
+        /// Routing priority from 0 to 100. Higher values are preferred.
         #[arg(long, default_value_t)]
         priority: AccountPriority,
     },
-    /// Set startup priority for a registered account (0 to 100)
+    /// Set routing priority for a registered account (0 to 100)
     SetPriority {
         name: String,
         priority: AccountPriority,
@@ -311,7 +313,7 @@ impl AccountsCommand {
                         fs::remove_dir_all(home)?;
                     }
                 }
-                for ext in ["json", "active"] {
+                for ext in ["json", "active", "lock"] {
                     if let Err(err) = fs::remove_file(account.state_file(ext))
                         && err.kind() != std::io::ErrorKind::NotFound
                     {
@@ -344,65 +346,5 @@ impl AccountsCommand {
                 Ok(())
             }
         }
-    }
-}
-
-struct Selected {
-    account: Account,
-    _lease: File,
-}
-static SELECTED: OnceLock<Selected> = OnceLock::new();
-
-/// Select once before constructing any provider clients. All routes, including
-/// search and compaction, then share exactly the same credential file.
-pub fn select_for_listener(requested: Option<&str>) -> Result<()> {
-    if requested.is_none()
-        && (std::env::var_os("CCP_CODEX_AUTH_FILE").is_some()
-            || !root().join("accounts.json").try_exists()?)
-    {
-        return Ok(());
-    }
-    let _guard = lock_registry(&root().join("accounts.lock"))?;
-    let accounts = registry()?.accounts;
-    let account = if let Some(name) = requested {
-        accounts
-            .into_iter()
-            .find(|a| a.name == name)
-            .with_context(|| format!("Codex account {name} is not registered"))?
-    } else if accounts.is_empty() {
-        return Ok(());
-    } else {
-        listing::preferred(accounts)?
-    };
-    account.check_login()?;
-    let path = account.state_file("active");
-    fs::create_dir_all(path.parent().context("Missing Codex state directory")?)?;
-    let lease = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
-    lease.lock_shared()?;
-    SELECTED
-        .set(Selected {
-            account,
-            _lease: lease,
-        })
-        .map_err(|_| anyhow::anyhow!("A Codex login is already selected"))
-}
-
-pub(super) fn selected_login() -> Option<(PathBuf, String)> {
-    SELECTED.get().map(|s| {
-        (
-            s.account.home().join("auth.json"),
-            s.account.identity.clone(),
-        )
-    })
-}
-
-pub(super) fn observe_limits(event: &serde_json::Value) {
-    if let Some(selected) = SELECTED.get() {
-        usage::observe(&selected.account, event);
     }
 }

@@ -1,5 +1,7 @@
 //! Native Codex CLI routes. The proxy owns authentication on both transports.
-use std::sync::Arc;
+mod history;
+
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use axum::{
@@ -34,6 +36,7 @@ use crate::{
     openai_compat::MAX_OPENAI_REQUEST_BYTES,
     provider::RequestContext,
     providers::codex::{
+        accounts::{Attempts, Login},
         events,
         native::{
             CodexNativeBackend, NativeResponseObserver, openai_error, resolve_native_model,
@@ -208,6 +211,12 @@ pub(super) async fn upgrade(
 }
 
 struct Turn {
+    attempts: Attempts,
+    login: Option<Arc<Login>>,
+    request: Value,
+    ctx: RequestContext,
+    retryable: bool,
+    output: history::Output,
     guard: RequestMonitorGuard,
     observer: NativeResponseObserver,
     model: String,
@@ -215,17 +224,18 @@ struct Turn {
 }
 
 impl Turn {
-    fn event(&mut self, text: &str) -> bool {
-        let Ok(event) = serde_json::from_str::<Value>(text) else {
-            return false;
-        };
-        let failure = events::classify_event_failure(&event);
+    fn event(
+        &mut self,
+        event: Value,
+        bytes: usize,
+        failure: Option<events::CodexEventFailure>,
+    ) -> bool {
         let terminal = failure.is_some()
             || matches!(
                 event["type"].as_str(),
                 Some("response.completed" | "response.done" | "response.cancelled")
             );
-        self.observer.websocket_event(event, text.len());
+        self.observer.websocket_event(event, bytes);
         if !terminal {
             return false;
         }
@@ -266,17 +276,19 @@ async fn send_frame<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 }
 
 struct Peer {
+    // An idle socket must not keep a former login locked for removal.
+    login: Option<Weak<Login>>,
     socket: CodexWebSocketStream,
     lite: bool,
 }
 
-// One native client owns one upstream socket. Open it after the first create
-// so the model selects the same transport headers as an HTTP request.
+// Reuse one upstream connection per downstream client until the login changes.
 struct Relay {
     backend: Arc<CodexNativeBackend>,
     session_id: Option<String>,
     monitor: Option<MonitorHandle>,
     peer: Option<Peer>,
+    history: history::History,
     active: Option<Turn>,
 }
 
@@ -288,6 +300,9 @@ impl Relay {
             // A completion may cross an interrupt in flight. Let the upstream
             // socket acknowledge the response ID even after a terminal event.
             Some("response.interrupt" | "response.cancel") => {
+                if let Some(turn) = &mut self.active {
+                    turn.retryable = false;
+                }
                 if let Some(peer) = &mut self.peer {
                     return send_frame(&mut peer.socket, Message::Text(text)).await;
                 }
@@ -310,14 +325,68 @@ impl Relay {
             &request.model,
             &body,
         );
-        let peer = match &mut self.peer {
-            Some(peer) => peer,
-            None => {
-                let socket = self
+        let mut attempts = Attempts::default();
+        let login = attempts.next().await.map_err(|error| {
+            let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY);
+            guard.failed(status, error.message);
+            (status.as_u16(), "No registered Codex account is available")
+        })?;
+        let mut turn = Turn {
+            attempts,
+            login,
+            request: body,
+            ctx: ctx.clone(),
+            retryable: true,
+            output: history::Output::default(),
+            guard,
+            observer: NativeResponseObserver::websocket(ctx),
+            model: request.model,
+            started,
+        };
+        self.send_create(&mut turn, lite).await?;
+        self.active = Some(turn);
+        Ok(())
+    }
+
+    async fn send_create(&mut self, turn: &mut Turn, lite: bool) -> Result<(), RelayError> {
+        loop {
+            let changed = self.peer.as_ref().is_some_and(|peer| {
+                peer.login.as_ref().map(Weak::as_ptr) != turn.login.as_ref().map(Arc::as_ptr)
+            });
+            let frame = self.history.frame(&turn.request, changed)?;
+            if changed || self.peer.is_none() {
+                match self
                     .backend
-                    .connect_socket(&ctx, lite)
+                    .connect_socket(&turn.ctx, lite, turn.login.as_deref())
                     .await
-                    .map_err(|error| {
+                {
+                    Ok(socket) => {
+                        self.peer = Some(Peer {
+                            socket,
+                            lite,
+                            login: turn.login.as_ref().map(Arc::downgrade),
+                        });
+                    }
+                    Err(error) => {
+                        if let Some(login) = &turn.login {
+                            login.rejection(
+                                error.status,
+                                error.retry_after.as_deref(),
+                                error
+                                    .usage_limit
+                                    .as_ref()
+                                    .filter(|v| {
+                                        v.window != Some(events::CodexLimitWindow::FiveHour)
+                                    })
+                                    .and_then(|v| v.resets_at),
+                            );
+                            if error.status == 429
+                                && let Ok(Some(next)) = turn.attempts.next().await
+                            {
+                                turn.login = Some(next);
+                                continue;
+                            }
+                        }
                         let status =
                             StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY);
                         let message = if status == StatusCode::UNAUTHORIZED {
@@ -325,20 +394,68 @@ impl Relay {
                         } else {
                             "Codex WebSocket handshake failed"
                         };
-                        guard.failed(status, message.into());
-                        (status.as_u16(), message)
-                    })?;
-                self.peer.insert(Peer { socket, lite })
+                        turn.guard.failed(status, message.into());
+                        return Err((status.as_u16(), message));
+                    }
+                }
             }
+            let peer = self.peer.as_mut().expect("connected Codex WebSocket");
+            return send_frame(&mut peer.socket, Message::Text(frame)).await;
+        }
+    }
+
+    // Suppress an explicit quota rejection only if another account accepts
+    // the retry. Never reissue a turn after a tool, output or cancellation.
+    async fn upstream_message(&mut self, text: &str) -> Result<bool, RelayError> {
+        let Some(mut turn) = self.active.take() else {
+            // The upstream can send a quota snapshot after response.completed.
+            if let Some(login) = self
+                .peer
+                .as_ref()
+                .and_then(|p| p.login.as_ref())
+                .and_then(Weak::upgrade)
+                && let Ok(event) = serde_json::from_str::<Value>(text)
+                && event["type"] == "codex.rate_limits"
+            {
+                login.observe(&event, None);
+            }
+            return Ok(true);
         };
-        self.active = Some(Turn {
-            guard,
-            observer: NativeResponseObserver::websocket(ctx),
-            model: request.model,
-            started,
-        });
-        // Never retry a sent frame. Only the CLI knows how to rebuild its history.
-        send_frame(&mut peer.socket, Message::Text(body.to_string())).await
+        let Ok(event) = serde_json::from_str::<Value>(text) else {
+            turn.retryable = false;
+            self.active = Some(turn);
+            return Ok(true);
+        };
+        let failure = events::classify_event_failure(&event);
+        if let Some(login) = &turn.login {
+            if login.observe(&event, failure.as_ref())
+                && turn.retryable
+                && let Ok(Some(next)) = turn.attempts.next().await
+            {
+                turn.login = Some(next);
+                let lite = self.peer.as_ref().expect("response has a peer").lite;
+                config::with_request_snapshot(self.send_create(&mut turn, lite)).await?;
+                self.active = Some(turn);
+                return Ok(false);
+            }
+            match event["type"].as_str() {
+                Some(
+                    "keepalive" | "codex.rate_limits" | "response.created" | "response.in_progress",
+                ) => (),
+                Some("response.completed" | "response.done") if failure.is_none() => {
+                    self.history
+                        .complete(&turn.request, &event, std::mem::take(&mut turn.output));
+                }
+                _ => {
+                    turn.retryable = false;
+                    turn.output.observe(&event, text.len());
+                }
+            }
+        }
+        if !turn.event(event, text.len(), failure) {
+            self.active = Some(turn);
+        }
+        Ok(true)
     }
 }
 
@@ -353,6 +470,7 @@ async fn relay(
         session_id,
         monitor,
         peer: None,
+        history: history::History::default(),
         active: None,
     };
     loop {
@@ -377,10 +495,9 @@ async fn relay(
             },
             incoming = next_upstream => match incoming {
                 Some(Ok(Message::Text(text))) => {
-                    if state.active.as_mut().is_some_and(|turn| turn.event(&text)) {
-                        state.active = None;
+                    if state.upstream_message(&text).await? {
+                        send_frame(client, Message::Text(text)).await?;
                     }
-                    send_frame(client, Message::Text(text)).await?;
                 }
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => (),
                 Some(Ok(Message::Close(frame))) => {

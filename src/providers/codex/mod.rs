@@ -104,6 +104,48 @@ fn fork_isolated_conversation_identity(
 }
 
 impl CodexProvider {
+    async fn route_messages(
+        &self,
+        body: MessagesRequest,
+        ctx: RequestContext,
+        identity: Option<ConversationIdentity>,
+    ) -> Response {
+        if !accounts::Attempts::enabled() {
+            return self.handle_messages_inner(body, ctx, identity).await;
+        }
+        let mut attempts = accounts::Attempts::default();
+        let mut rejected = None;
+        loop {
+            let login = match attempts.next().await {
+                Ok(Some(login)) => login,
+                Err(err) => return rejected.unwrap_or_else(|| map_codex_error_to_response(&err)),
+                Ok(None) => unreachable!("registered listener"),
+            };
+            // A continuation and its upstream socket belong to one login.
+            let owner = identity.as_ref().map(|owner| match owner {
+                ConversationIdentity::Main(id) => {
+                    ConversationIdentity::Main(format!("{}:{id}", login.id()))
+                }
+                ConversationIdentity::Agent(id, agent) => {
+                    ConversationIdentity::Agent(format!("{}:{id}", login.id()), agent.clone())
+                }
+            });
+            let provider = Self {
+                client: login.client().clone(),
+            };
+            let mut response = provider
+                .handle_messages_inner(body.clone(), ctx.clone(), owner)
+                .await;
+            let status = response.status();
+            login.response(status.as_u16(), response.headers());
+            if status != StatusCode::TOO_MANY_REQUESTS {
+                response.extensions_mut().insert(login);
+                return response;
+            }
+            rejected = Some(response);
+        }
+    }
+
     async fn handle_messages_inner(
         &self,
         body: MessagesRequest,
@@ -608,7 +650,7 @@ impl Provider for CodexProvider {
     }
 
     async fn handle_messages(&self, body: MessagesRequest, ctx: RequestContext) -> Response {
-        self.handle_messages_inner(body, ctx, None).await
+        self.route_messages(body, ctx, None).await
     }
 
     async fn handle_messages_with_conversation_identity(
@@ -617,8 +659,7 @@ impl Provider for CodexProvider {
         ctx: RequestContext,
         conversation_identity: Option<ConversationIdentity>,
     ) -> Response {
-        self.handle_messages_inner(body, ctx, conversation_identity)
-            .await
+        self.route_messages(body, ctx, conversation_identity).await
     }
 
     async fn handle_count_tokens(&self, body: MessagesRequest, ctx: RequestContext) -> Response {
