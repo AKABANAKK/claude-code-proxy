@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -715,6 +716,11 @@ fn test_websocket_http_client() -> reqwest::Client {
         .expect("failed to create test WebSocket HTTP client")
 }
 
+enum NativeEndpoint {
+    Responses { lite: bool, stream: bool },
+    Search,
+}
+
 pub struct CodexHttpClient {
     client: reqwest::Client,
     native_client: reqwest::Client,
@@ -1002,9 +1008,39 @@ impl CodexHttpClient {
         use_responses_lite: bool,
         stream: bool,
     ) -> Result<reqwest::Response, CodexError> {
+        self.post_native_json(
+            body,
+            ctx,
+            NativeEndpoint::Responses {
+                lite: use_responses_lite,
+                stream,
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn post_native_search(
+        &self,
+        body: &serde_json::Value,
+        ctx: &RequestContext,
+    ) -> Result<reqwest::Response, CodexError> {
+        self.post_native_json(body, ctx, NativeEndpoint::Search)
+            .await
+    }
+
+    async fn post_native_json(
+        &self,
+        body: &serde_json::Value,
+        ctx: &RequestContext,
+        endpoint: NativeEndpoint,
+    ) -> Result<reqwest::Response, CodexError> {
+        let url = match endpoint {
+            NativeEndpoint::Responses { .. } => Cow::Borrowed(self.base_url.as_str()),
+            NativeEndpoint::Search => Cow::Owned(search_endpoint(&self.base_url)),
+        };
         let body_json = serde_json::to_string(body).map_err(|err| CodexError {
             status: 500,
-            message: "Failed to serialize native Responses request".to_string(),
+            message: "Failed to serialize native Codex request".to_string(),
             detail: Some(err.to_string()),
             retry_after: None,
             usage_limit: None,
@@ -1026,7 +1062,12 @@ impl CodexHttpClient {
 
         loop {
             let started_at = Instant::now();
-            let mut headers = build_native_codex_headers(&auth, ctx, use_responses_lite, stream)?;
+            let mut headers = match endpoint {
+                NativeEndpoint::Responses { lite, stream } => {
+                    build_native_codex_headers(&auth, ctx, lite, stream)?
+                }
+                NativeEndpoint::Search => build_codex_search_headers(&auth, ctx)?,
+            };
             let (request_body, compressed_bytes) = encode_codex_http_body(
                 &mut headers,
                 &body_json,
@@ -1035,7 +1076,7 @@ impl CodexHttpClient {
             if let Some(traffic) = ctx.traffic.as_deref() {
                 write_codex_http_request_capture(
                     traffic,
-                    &self.base_url,
+                    &url,
                     &headers,
                     &body_json,
                     compressed_bytes,
@@ -1043,7 +1084,7 @@ impl CodexHttpClient {
             }
 
             let response = self
-                .attempt_native_responses(&headers, request_body)
+                .attempt_native_json(&url, &headers, request_body)
                 .await?;
             let status = response.status().as_u16();
             if status == 401 && !refresh_attempted {
@@ -1064,12 +1105,13 @@ impl CodexHttpClient {
         }
     }
 
-    async fn attempt_native_responses(
+    async fn attempt_native_json(
         &self,
+        url: &str,
         headers: &http::HeaderMap,
         request_body: Vec<u8>,
     ) -> Result<reqwest::Response, CodexError> {
-        let mut request = self.native_client.post(&self.base_url);
+        let mut request = self.native_client.post(url);
         for (key, value) in headers {
             request = request.header(key.as_str(), value.as_bytes());
         }
@@ -1098,6 +1140,46 @@ impl CodexHttpClient {
             usage_limit: None,
             origin: CodexErrorOrigin::Http,
         })
+    }
+
+    /// Each native client owns one upstream socket. A continuation must never be
+    /// replayed on another client's connection, even for the same session ID.
+    pub(super) async fn connect_native_websocket(
+        &self,
+        ctx: &RequestContext,
+        lite: bool,
+    ) -> Result<super::websocket::CodexWebSocketStream, CodexError> {
+        use super::websocket::{self, WEBSOCKET_CONNECT_TIMEOUT_MS};
+        let url = websocket::to_websocket_url(&self.base_url)
+            .map_err(|_| CodexError::new(502, "Invalid Codex WebSocket URL".into()))?;
+        let mut auth = self
+            .auth_manager
+            .get_auth()
+            .await
+            .map_err(auth_refresh_error)?;
+        let mut refreshed = false;
+        loop {
+            let headers =
+                websocket::codex_websocket_headers(&build_codex_headers(&auth, ctx, lite)?);
+            let attempt = websocket::connect_with_timeout(
+                &self.websocket_client,
+                &self.websocket_proxy_config,
+                &url,
+                &headers,
+                WEBSOCKET_CONNECT_TIMEOUT_MS,
+            )
+            .await;
+            if !refreshed && attempt.as_ref().is_err_and(|error| error.status == 401) {
+                refreshed = true;
+                auth = self
+                    .auth_manager
+                    .force_refresh(&auth.access)
+                    .await
+                    .map_err(auth_refresh_error)?;
+                continue;
+            }
+            return attempt;
+        }
     }
 
     pub async fn post_codex(

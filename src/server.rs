@@ -50,6 +50,8 @@ use std::time::Instant;
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
+mod codex_cli;
+
 const CLAUDE_AUTO_REVIEW_SYSTEM_PREFIX: &str =
     "You are a security monitor for autonomous AI coding agents.";
 const CODEX_AUTO_REVIEW_MODEL: &str = "gpt-6-luna";
@@ -169,9 +171,34 @@ pub async fn serve_listener(
     monitor: Option<MonitorHandle>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
+    let mode = ProxyMode::All;
+    serve_proxy(listener, monitor, mode, Arc::new(mode.registry()), shutdown).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ProxyMode {
+    All,
+    CodexOnly,
+}
+
+impl ProxyMode {
+    pub fn registry(self) -> Registry {
+        match self {
+            Self::All => Registry::with_default_alias(),
+            Self::CodexOnly => Registry::codex_only(),
+        }
+    }
+}
+
+pub async fn serve_proxy(
+    listener: TcpListener,
+    monitor: Option<MonitorHandle>,
+    mode: ProxyMode,
+    registry: Arc<Registry>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
     let local_addr = listener.local_addr()?;
     let port = local_addr.port();
-    let registry = Arc::new(Registry::with_default_alias());
     let mut shutdown = Box::pin(shutdown);
     tokio::select! {
         _ = async {
@@ -202,7 +229,10 @@ pub async fn serve_listener(
             ),
         ])),
     );
-    let app = app_with_monitor(registry, monitor);
+    let app = match mode {
+        ProxyMode::All => app_with_monitor(registry, monitor),
+        ProxyMode::CodexOnly => app_with_options(registry, monitor, true),
+    };
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
@@ -303,7 +333,11 @@ pub fn app_with_features(
         .route("/v1/models", get(handler_models));
     let router = if features.responses_api {
         router
-            .route("/v1/responses", post(handler_responses))
+            .route(
+                "/v1/responses",
+                post(handler_responses).get(codex_cli::upgrade),
+            )
+            .route("/v1/alpha/search", post(codex_cli::search))
             .route("/v1/chat/completions", post(handler_chat_completions))
     } else {
         router
@@ -1381,6 +1415,7 @@ fn native_session_id(headers: &http::HeaderMap) -> Option<String> {
     [
         "x-claude-code-session-id",
         "session_id",
+        "session-id",
         "x-client-request-id",
     ]
     .into_iter()

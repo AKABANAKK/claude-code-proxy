@@ -31,7 +31,7 @@ Codex Responses requests go directly to the native Codex API. The proxy translat
 
 ## Authentication boundary
 
-Each provider login belongs to claude-code-proxy. The proxy does not read native Codex, Grok, or Cursor Agent credentials. Credentials live in the platform credential store described in [Files and storage](/reference/files-and-storage/). OpenCode Go instead uses the configured subscription API key. Incoming `ANTHROPIC_AUTH_TOKEN` values are accepted for client compatibility and are not used as upstream credentials.
+Codex requests use the file-backed ChatGPT login from `codex login`. The proxy supplies this credential for HTTP, WebSocket and standalone search requests. Grok and Cursor Agent credentials are managed separately from their native clients. See [Files and storage](/reference/files-and-storage/) for the credential locations. OpenCode Go uses the configured subscription API key.
 
 ## Routing boundary
 

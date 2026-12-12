@@ -36,7 +36,8 @@ claude-code-proxy targets Claude Code's practical Anthropic API usage rather tha
 - Unsupported non-null request fields return an error instead of being ignored.
 - Grok search calls appear as Responses `web_search_call` items. Chat Completions returns the citations without a separate search item.
 - Cursor tool bridging supports `Read`, `Write`, and `Bash`. It requires streaming and a stable session ID.
-- Stored Responses operations, WebSocket ingress, multiple choices, audio, log probabilities, and arbitrary hosted tools are unsupported.
+- Codex CLI supports one in-flight Responses request per WebSocket, standalone search and remote compaction v2. The legacy `/v1/responses/compact` route is unavailable.
+- Stored Responses operations, multiple choices, audio, log probabilities, and arbitrary hosted tools are unsupported.
 
 ## Models and context
 

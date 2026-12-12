@@ -24,7 +24,7 @@ claude-code-proxy grok auth status
 claude-code-proxy cursor auth status
 ```
 
-Use that provider's login command when credentials are missing or expired. Codex requires ChatGPT subscription auth, not an OpenAI API key. Each provider uses proxy-owned credentials.
+Use that provider's login command when credentials are missing or expired. For Codex, run `codex login` with a ChatGPT account and check the [credential file path](/reference/files-and-storage/#provider-credentials).
 OpenCode Go has no `auth status` command; configure its API key through
 `CCP_OPENCODE_API_KEY`, `OPENCODE_API_KEY`, or `opencode.apiKey` in
 `config.json`.

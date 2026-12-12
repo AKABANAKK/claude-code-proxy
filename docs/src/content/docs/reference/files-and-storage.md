@@ -23,15 +23,14 @@ Windows falls back to `%USERPROFILE%/AppData/Roaming` and `%USERPROFILE%/AppData
 
 ## Provider credentials
 
-On macOS, Codex and Cursor use Keychain services:
+Codex uses the file created by `codex login`. The proxy looks up `CCP_CODEX_AUTH_FILE` first, then `$CODEX_HOME/auth.json`, then `~/.codex/auth.json`. The proxy reads one file and writes refreshed tokens back to that file. `CCP_CONFIG_DIR` leaves this location unchanged.
 
-- `claude-code-proxy.codex`
-- `claude-code-proxy.cursor`
+Cursor uses the `claude-code-proxy.cursor` Keychain service on macOS.
 
-Kimi and Grok use `<configuration-root>/<provider>/auth.json` on every platform. Codex and Cursor use the same file layout on Linux and Windows. File-backed credentials are written with restrictive permissions where supported.
+Kimi and Grok use `<configuration-root>/<provider>/auth.json` on every platform. Cursor uses the same file layout on Linux and Windows. File-backed credentials are written with restrictive permissions where supported.
 
-When `CCP_CONFIG_DIR` is set, file-backed provider credentials use
-`<CCP_CONFIG_DIR>/<provider>/auth.json`, including Codex and Cursor on macOS.
+When `CCP_CONFIG_DIR` is set, proxy-owned file credentials use
+`<CCP_CONFIG_DIR>/<provider>/auth.json`, including Cursor on macOS.
 `CCP_CURSOR_AUTH_TOKEN` bypasses Cursor's local credential store for that
 process.
 
@@ -48,7 +47,7 @@ come from this file independently of Claude Code's Keychain credentials.
 Account selection, temporary blocks,
 and invalidation state are kept in memory and reset when the proxy restarts.
 
-The proxy owns these credentials independently of native Codex, Grok, and Cursor Agent stores.
+The proxy manages Grok and Cursor credentials independently of their native clients.
 
 ## Claude account usage snapshots
 

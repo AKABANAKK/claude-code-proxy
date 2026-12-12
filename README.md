@@ -94,6 +94,23 @@ curl http://127.0.0.1:18765/v1/images/generations \
 
 The opt-in Images API returns base64 image data and consumes the signed-in account's image quota. Image prompts and payloads are excluded from traffic captures. See the [HTTP API](https://claude-code-proxy.raine.dev/reference/http-api/) for generation and edit schemas.
 
+## Use Codex CLI through the local proxy
+
+After `codex login`, create a separate CLI profile once. Pick a free port and
+use the same port for both commands. The example leaves port 18765 available
+for an existing proxy.
+
+```sh
+claude-code-proxy codex profile --port 18766 > "${CODEX_HOME:-$HOME/.codex}/ccp.config.toml"
+claude-code-proxy codex serve --port 18766
+```
+
+Run `codex -p ccp -m gpt-6-sol` in another terminal. The profile contains no
+credentials. The proxy uses the current Codex CLI login for WebSocket and HTTP
+Responses, standalone web search, and remote compaction v2. Only Codex starts
+in this mode. See the [Codex guide](docs/src/content/docs/providers/codex.md)
+for profile support and how to use the regular `serve` command instead.
+
 ## Claude and Codex on one proxy
 
 `claude-*` models and the `opus`, `sonnet`, and `haiku` aliases are relayed to

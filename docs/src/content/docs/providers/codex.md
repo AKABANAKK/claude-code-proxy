@@ -13,16 +13,36 @@ harnesses:
 
 ## Account and authentication
 
-Sign in with a **ChatGPT Plus or Pro account**, not OpenAI API credentials.
+Sign in with a **ChatGPT account that includes Codex**. For a headless login, use `codex login --device-auth`.
 
 ```sh
-claude-code-proxy codex auth login
-# Headless device-code flow
-claude-code-proxy codex auth device
+codex login
 claude-code-proxy codex auth status
 ```
 
-The proxy owns its tokens and does not read native Codex CLI credentials. It refreshes expiring access tokens with a single-flight guard. See [Files and storage](/reference/files-and-storage/) for credential locations.
+The proxy reads one file-backed ChatGPT login from the Codex CLI and writes refreshed tokens to the same file. See [Files and storage](/reference/files-and-storage/) for credential locations. If your CLI only stores credentials in the OS keyring, select `cli_auth_credentials_store = "file"` in your Codex configuration before signing in.
+
+## Use Codex CLI as the client
+
+Create a named profile once. This example uses Codex CLI 0.177.3 and port 18766 so the usual proxy can keep running on 18765. Choose a new profile name if `ccp.config.toml` already exists.
+
+```sh
+claude-code-proxy codex profile --port 18766 > "${CODEX_HOME:-$HOME/.codex}/ccp.config.toml"
+claude-code-proxy codex serve --port 18766
+```
+
+In another terminal, start a conversation or resume one previously started with the profile.
+
+```sh
+codex -p ccp -m gpt-6-sol
+codex -p ccp resume --last
+```
+
+- `codex serve` listens on loopback and initializes only Codex. It skips Claude account checks. The current account's usage limits apply throughout the session.
+- The profile selects a local Responses provider with WebSockets and HTTP support. It contains no tokens or API keys. Running Codex without `-p ccp` leaves the default provider in effect.
+- The profile enables the experimental standalone search feature. The CLI may display a warning. Codex's `web_search` setting controls search access.
+- `/compact` uses remote compaction v2 over Responses. The CLI manages conversation history, tool results and `previous_response_id`. No Claude Code continuation or compaction flags are required.
+- To use the regular multi-provider listener, start `CCP_CODEX_RESPONSES_API=1 claude-code-proxy serve` and generate the profile for its port. Keep this unauthenticated listener on loopback.
 
 ## Models and fast mode
 
@@ -38,9 +58,8 @@ with that flag can be requested explicitly. Catalog models use their
 
 The file is checked at most once per second. Missing, malformed, or oversized
 (over 8 MiB) files fall back to built-in models. Incomplete entries are skipped.
-The catalog is advisory: its age, CLI version, and account identity are not
-validated, and it does not guarantee access with the proxy's separate login.
-The proxy does not fetch models or read Codex CLI credentials.
+The catalog is advisory. The proxy reads it locally without checking its age,
+CLI version, or account identity. Model access depends on the current login.
 
 Claude-style aliases map to Codex models: `haiku` and `claude-haiku-*` to `gpt-6-luna`, `sonnet` and `claude-sonnet-*` to `gpt-5.6-terra`, and `opus`, `fable`, `claude-opus-*` (including `claude-opus-5-5`), and `claude-fable-*` to `gpt-6-sol`.
 
@@ -174,7 +193,7 @@ While the native request is active, the monitor shows `compacting`. Structured l
 
 The Responses route preserves native JSON or SSE response bodies for registered Codex models. The Chat Completions route translates standard text messages, reasoning effort, JSON object or JSON Schema output, and buffered or streaming responses. Its omitted reasoning effort defaults to `medium`; the proxy-wide Codex effort override still takes precedence.
 
-The proxy replaces incoming credentials with stored Codex auth for both routes. Response retrieval or deletion, function calling through Chat Completions, and WebSocket ingress are outside their scope. See [HTTP API](/reference/http-api/) for supported Chat Completions fields and error behavior.
+For Codex requests the proxy replaces incoming credentials with the current Codex CLI login. The same setting enables Codex WebSocket upgrades at `GET /v1/responses` and standalone search at `POST /v1/alpha/search`. Stored response retrieval and deletion remain unsupported. See [HTTP API](/reference/http-api/) for supported Chat Completions fields and error behavior.
 
 ## Images API
 
