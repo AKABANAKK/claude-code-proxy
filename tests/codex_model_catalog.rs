@@ -75,6 +75,7 @@ async fn catalog_drives_discovery_routing_tiers_and_lanes_in_actual_process() {
     assert!(listing.contains("gpt-6.1-terra"));
     assert!(listing.contains("gpt-6-astra-ultrafast"));
     assert!(listing.contains("gpt-6.2-astra-ultrafast"));
+    assert!(listing.contains("gpt-6.3-astra-fast"));
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -170,6 +171,13 @@ async fn catalog_drives_discovery_routing_tiers_and_lanes_in_actual_process() {
             Some("ultrafast"),
         ),
         ("gpt-6.2-astra", "gpt-6.2-astra", true, None),
+        ("gpt-6.3-astra", "gpt-6.3-astra", true, None),
+        (
+            "gpt-6.3-astra-fast",
+            "gpt-6.3-astra",
+            true,
+            Some("priority"),
+        ),
         (
             "gpt-6.2-astra-fast",
             "gpt-6.2-astra",
@@ -215,6 +223,18 @@ async fn catalog_drives_discovery_routing_tiers_and_lanes_in_actual_process() {
         assert_eq!(headers["authorization"], "Bearer synthetic-access");
     }
     for (route, requested, base, tier) in [
+        (
+            "/v1/messages",
+            "gpt-6.3-astra-fast",
+            "gpt-6.3-astra",
+            "priority",
+        ),
+        (
+            "/v1/chat/completions",
+            "gpt-6.3-astra-fast",
+            "gpt-6.3-astra",
+            "priority",
+        ),
         (
             "/v1/messages",
             "gpt-test-future-fast",
@@ -282,7 +302,11 @@ async fn catalog_drives_discovery_routing_tiers_and_lanes_in_actual_process() {
             json!({"codex":{"fullLane":full_lane}}).to_string(),
         )
         .unwrap();
-        for (model, lite) in [("gpt-test-future", true), ("gpt-test-hidden", false)] {
+        for (model, lite) in [
+            ("gpt-test-future", true),
+            ("gpt-test-hidden", false),
+            ("gpt-6.3-astra", !full_lane),
+        ] {
             for route in ["/v1/responses", "/v1/messages"] {
                 let body = if route == "/v1/responses" {
                     json!({"model":model,"input":"synthetic"})
@@ -306,13 +330,14 @@ async fn catalog_drives_discovery_routing_tiers_and_lanes_in_actual_process() {
                 assert_eq!(
                     headers.contains_key("x-openai-internal-codex-responses-lite"),
                     lite,
-                    "catalog lane must remain authoritative for {model} fullLane={full_lane}"
+                    "{model} {route} fullLane={full_lane}"
                 );
             }
         }
     }
     std::fs::remove_file(dir.path().join("config.json")).unwrap();
     for rejected in [
+        "gpt-6.3-astra-ultrafast",
         "gpt-6.1-terra-ultrafast",
         "gpt-test-denied",
         "gpt-test-incomplete",
@@ -379,7 +404,7 @@ async fn catalog_drives_discovery_routing_tiers_and_lanes_in_actual_process() {
         .unwrap()
         .iter()
         .filter_map(|model| model["id"].as_str())
-        .filter(|id| id.starts_with("gpt-6.2-"))
+        .filter(|id| id.starts_with("gpt-6.2-") || id.starts_with("gpt-6.3-"))
         .collect();
     assert_eq!(
         ids,
@@ -390,6 +415,8 @@ async fn catalog_drives_discovery_routing_tiers_and_lanes_in_actual_process() {
             "gpt-6.2-sol",
             "gpt-6.2-sol-fast",
             "gpt-6.2-sol-ultrafast",
+            "gpt-6.3-astra",
+            "gpt-6.3-astra-fast",
         ]
     );
     upstream_task.abort();
