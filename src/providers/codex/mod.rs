@@ -29,7 +29,7 @@ use crate::anthropic::schema::{CountTokensResponse, MessagesRequest};
 use crate::anthropic::sse::parse_sse_events;
 use crate::config;
 use crate::logging::create_logger;
-use crate::monitor::usage_from_anthropic_sse;
+use crate::monitor::{FastMode, usage_from_anthropic_sse};
 use crate::provider::{CliHandlers, Provider, RequestContext};
 use crate::registry;
 use crate::request_identity::ConversationIdentity;
@@ -55,7 +55,7 @@ use self::translate::model_allowlist::{
 };
 use self::translate::reducer::{FinishMetadata, finish_metadata_from_upstream};
 use self::translate::request::{
-    TranslateOptions, claude_ephemeral_fork_label, has_hosted_web_search,
+    ServiceTier, TranslateOptions, claude_ephemeral_fork_label, has_hosted_web_search,
     is_compact_messages_request, translate_request,
 };
 
@@ -271,6 +271,16 @@ impl CodexProvider {
                 );
             }
         };
+
+        // Translation applies configuration overrides and model-specific tier limits.
+        if let Some(monitor) = &ctx.monitor {
+            let mode = match translated.service_tier {
+                Some(ServiceTier::Priority) => Some(FastMode::Fast),
+                Some(ServiceTier::Ultrafast) => Some(FastMode::Ultrafast),
+                Some(ServiceTier::Flex) | None => None,
+            };
+            monitor.fast_mode_selected(&ctx.req_id, mode);
+        }
 
         let compact_boundary = is_compact_messages_request(&body);
         let fork_label = (!compact_boundary)

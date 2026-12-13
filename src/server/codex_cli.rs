@@ -32,7 +32,7 @@ use super::{
 use crate::{
     config,
     logging::create_logger,
-    monitor::{EndpointKind, MonitorHandle},
+    monitor::{EndpointKind, FastMode, MonitorHandle},
     openai_compat::MAX_OPENAI_REQUEST_BYTES,
     provider::RequestContext,
     providers::codex::{
@@ -84,6 +84,7 @@ fn start_request(
         monitor.request_started(&req_id, session_id.clone(), session_seq, endpoint);
         monitor.provider_selected(&req_id, "codex", model, effort);
         monitor.model_resolved(&req_id, model);
+        monitor.fast_mode_selected(&req_id, FastMode::from_wire(body["service_tier"].as_str()));
         if let Some(capture) = &traffic {
             monitor.traffic_capture_path(&req_id, capture.root().to_path_buf());
         }

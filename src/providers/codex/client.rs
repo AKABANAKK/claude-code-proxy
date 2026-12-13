@@ -1015,6 +1015,10 @@ impl CodexHttpClient {
         use_responses_lite: bool,
         stream: bool,
     ) -> Result<reqwest::Response, CodexError> {
+        if let Some(monitor) = &ctx.monitor {
+            let mode = crate::monitor::FastMode::from_wire(body["service_tier"].as_str());
+            monitor.fast_mode_selected(&ctx.req_id, mode);
+        }
         self.post_native_json(
             body,
             ctx,

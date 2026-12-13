@@ -34,6 +34,27 @@ fn command(dir: &TempDir) -> Command {
     cmd
 }
 
+async fn assert_recent_fast_mode(client: &reqwest::Client, url: &str, tier: Option<&str>) {
+    let monitor: Value = client
+        .get(format!("{url}/monitor"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let expected = match tier {
+        Some("priority") => Some("fast"),
+        Some("ultrafast") => Some("ultrafast"),
+        _ => None,
+    };
+    let recent = &monitor["snapshot"]["recent"][0];
+    assert_eq!(recent["http_status"], 200);
+    assert_eq!(recent["fast"].as_str(), expected);
+}
+
 fn write_catalog(dir: &TempDir, extra: &str) {
     let entry = |slug, supported, visibility, lite| {
         json!({
@@ -215,6 +236,7 @@ async fn catalog_drives_discovery_routing_tiers_and_lanes_in_actual_process() {
             .unwrap();
         assert_eq!(body["model"], expected);
         assert_eq!(body.get("service_tier").and_then(Value::as_str), tier);
+        assert_recent_fast_mode(&client, &url, tier).await;
         assert_eq!(
             headers.contains_key("x-openai-internal-codex-responses-lite"),
             lite,
@@ -293,6 +315,7 @@ async fn catalog_drives_discovery_routing_tiers_and_lanes_in_actual_process() {
             .unwrap();
         assert_eq!(body["model"], base);
         assert_eq!(body["service_tier"], tier);
+        assert_recent_fast_mode(&client, &url, Some(tier)).await;
         assert!(headers.contains_key("x-openai-internal-codex-responses-lite"));
         assert!(body.get("client_metadata").is_some());
     }

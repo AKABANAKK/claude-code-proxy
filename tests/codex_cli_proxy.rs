@@ -224,8 +224,8 @@ async fn one_upstream_websocket_preserves_deltas_tools_compaction_and_errors() {
     let proxy = Proxy::start(upstream.local_addr().unwrap()).await;
     let exchange = async {
         let (mut client, _) = connect_async(proxy.ws_request()).await.unwrap();
-        let warmup =
-            json!({"type":"response.create","generate":false,"model":"gpt-6-sol","input":[]});
+        let warmup = json!({"type":"response.create","generate":false,
+            "model":"gpt-6.2-sol","service_tier":"priority","input":[]});
         client
             .send(Message::Text(warmup.to_string()))
             .await
@@ -246,17 +246,26 @@ async fn one_upstream_websocket_preserves_deltas_tools_compaction_and_errors() {
         .await
         .unwrap();
         assert_eq!(receive(&mut server).await, warmup);
+        assert_eq!(
+            proxy.get("/monitor").await["snapshot"]["active"][0]["fast"],
+            "fast"
+        );
         let ready = json!({"type":"response.completed","response":{"id":"resp_1","output":[]}});
         server.send(Message::Text(ready.to_string())).await.unwrap();
         assert_eq!(receive(&mut client).await, ready);
 
-        let follow_up = json!({"type":"response.create","model":"gpt-6-sol","previous_response_id":"resp_1",
+        let follow_up = json!({"type":"response.create","model":"gpt-6.2-sol","previous_response_id":"resp_1",
+            "service_tier":"ultrafast",
             "input":[{"type":"function_call_output","call_id":"call_1","output":"done"}]});
         client
             .send(Message::Text(follow_up.to_string()))
             .await
             .unwrap();
         assert_eq!(receive(&mut server).await, follow_up);
+        assert_eq!(
+            proxy.get("/monitor").await["snapshot"]["active"][0]["fast"],
+            "ultrafast"
+        );
         let started = json!({"type":"response.created","response":{"id":"resp_2"}});
         server
             .send(Message::Text(started.to_string()))
@@ -278,19 +287,27 @@ async fn one_upstream_websocket_preserves_deltas_tools_compaction_and_errors() {
             assert_eq!(receive(&mut client).await, event);
         }
 
-        let compact = json!({"type":"response.create","model":"gpt-6-sol","previous_response_id":"resp_2",
+        let compact = json!({"type":"response.create","model":"gpt-6.2-sol","previous_response_id":"resp_2",
             "input":[{"type":"compaction_trigger"}]});
         client
             .send(Message::Text(compact.to_string()))
             .await
             .unwrap();
         assert_eq!(receive(&mut server).await, compact);
+        assert!(
+            proxy.get("/monitor").await["snapshot"]["active"][0]
+                .get("fast")
+                .is_none()
+        );
         let error = json!({"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"limit reached"}});
         server.send(Message::Text(error.to_string())).await.unwrap();
         assert_eq!(receive(&mut client).await, error);
         let monitor = proxy.get("/monitor").await;
         let recent = monitor["snapshot"]["recent"].as_array().unwrap();
         assert_eq!(recent.len(), 3);
+        assert!(recent[0].get("fast").is_none());
+        assert_eq!(recent[1]["fast"], "ultrafast");
+        assert_eq!(recent[2]["fast"], "fast");
         assert!(recent.iter().all(|row| row["session_id"] == "session-1"));
         assert!(
             recent

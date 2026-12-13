@@ -25,6 +25,10 @@ Read-only dashboard snapshot, available when monitor collection is enabled. The 
 
 The JSON envelope contains `version: 1` and a `snapshot` with the proxy start time, sessions, active requests and recent requests. It includes the monitor's display metadata, timing, token usage and computed throughput. It does not include credentials or request/response bodies. Process-local monotonic clocks remain in the service; snapshots contain elapsed durations instead.
 
+Entries in `snapshot.active` and `snapshot.recent` include an optional `fast` field.
+Its value is `fast` or `ultrafast` when the proxy requests that mode upstream.
+Other requests omit this field.
+
 The `monitor` CLI polls this endpoint. There is no corresponding mutation or shutdown endpoint. Attaching or disconnecting a viewer does not change proxy lifetime or request accounting.
 
 ## `POST /v1/messages`

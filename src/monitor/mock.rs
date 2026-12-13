@@ -5,8 +5,8 @@ use std::{
 };
 
 use super::{
-    ActiveRequest, CompletedRequest, EndpointKind, MonitorState, RequestStatus, SessionUsage,
-    session_summaries,
+    ActiveRequest, CompletedRequest, EndpointKind, FastMode, MonitorState, RequestStatus,
+    SessionUsage, session_summaries,
 };
 
 const TICK_MILLIS: u64 = 250;
@@ -85,6 +85,7 @@ fn mock_state_for_tick(
     streaming.provider = Some("codex".to_string());
     streaming.model = Some("claude-sonnet-4-6 → gpt-5.6-sol".to_string());
     streaming.effort = Some("high".to_string());
+    streaming.fast = Some(FastMode::Fast);
     streaming.generation_started_at = Some(now - Duration::from_secs(10));
     streaming.generation_started_instant = Some(instant_now - Duration::from_secs(10));
     streaming.generation_initial_output_tokens = 20;
@@ -193,6 +194,7 @@ fn mock_state_for_tick(
     success.provider = Some("codex".to_string());
     success.model = Some("claude-sonnet-4-6 → gpt-5.6-terra".to_string());
     success.effort = Some("xhigh".to_string());
+    success.fast = Some(FastMode::Fast);
     success.generation_duration = Some(Duration::from_secs(4));
     success.generation_initial_output_tokens = 32;
     success.streamed_bytes = 24_576;
@@ -275,7 +277,8 @@ fn mock_state_for_tick(
     );
     events.project = Some("provider-playground".to_string());
     events.provider = Some("codex".to_string());
-    events.model = Some("gpt-5.6-luna".to_string());
+    events.model = Some("gpt-6.2-sol".to_string());
+    events.fast = Some(FastMode::Ultrafast);
     events.generation_duration = Some(Duration::from_secs(4));
     events.stream_chunks = 48;
     recent.push_back(events);
@@ -665,6 +668,7 @@ fn active_request(
         provider: None,
         model: None,
         effort: None,
+        fast: None,
         endpoint,
         started_at: now - elapsed,
         started_instant: instant_now - elapsed,
@@ -704,6 +708,7 @@ fn completed_request(
         provider: None,
         model: None,
         effort: None,
+        fast: None,
         endpoint,
         started_at: finished_at - latency,
         finished_at,

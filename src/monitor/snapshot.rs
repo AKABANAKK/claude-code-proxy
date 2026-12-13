@@ -1,8 +1,8 @@
 //! Immutable dashboard read models. Process-local clocks and mutable accounting
 //! stay in the monitor store; viewers receive elapsed durations and computed rates.
 use super::{
-    ActiveRequest, CompletedRequest, EndpointKind, MonitorState, RequestStatus, SessionSummary,
-    Throughput,
+    ActiveRequest, CompletedRequest, EndpointKind, FastMode, MonitorState, RequestStatus,
+    SessionSummary, Throughput,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -100,6 +100,8 @@ pub struct ActiveSnapshot {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast: Option<FastMode>,
     pub endpoint: EndpointKind,
     pub started_at: SystemTime,
     pub generation_started_at: Option<SystemTime>,
@@ -137,6 +139,7 @@ impl From<ActiveRequest> for ActiveSnapshot {
             provider: value.provider,
             model: value.model,
             effort: value.effort,
+            fast: value.fast,
             endpoint: value.endpoint,
             started_at: value.started_at,
             generation_started_at: value.generation_started_at,
@@ -163,6 +166,8 @@ pub struct CompletedSnapshot {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast: Option<FastMode>,
     pub endpoint: EndpointKind,
     pub started_at: SystemTime,
     pub generation_started_at: Option<SystemTime>,
@@ -198,6 +203,7 @@ impl From<CompletedRequest> for CompletedSnapshot {
             provider: value.provider,
             model: value.model,
             effort: value.effort,
+            fast: value.fast,
             endpoint: value.endpoint,
             started_at: value.started_at,
             generation_started_at: value.generation_started_at,
@@ -288,13 +294,15 @@ mod tests {
             EndpointKind::Messages,
         );
         monitor.provider_selected("active", "codex", "gpt-6-astra", Some("high".into()));
+        monitor.fast_mode_selected("active", Some(FastMode::Fast));
         monitor.stream_progress("active", 40, 1, Some(8), Some(3));
         monitor.request_started(
             "done",
             Some("session".into()),
             Some(1),
-            EndpointKind::CountTokens,
+            EndpointKind::Responses,
         );
+        monitor.fast_mode_selected("done", Some(FastMode::Ultrafast));
         monitor.request_completed("done", 200, Some(11), None);
         let snapshot = MonitorSnapshot::from(monitor.snapshot());
         let encoded = serde_json::to_string(&snapshot).unwrap();
@@ -305,16 +313,26 @@ mod tests {
         assert_eq!(decoded.uptime, snapshot.uptime);
         assert_eq!(decoded.active[0].elapsed(), snapshot.active[0].elapsed());
         assert_eq!(decoded.active[0].rate(), snapshot.active[0].rate());
+        assert_eq!(decoded.active[0].fast, Some(FastMode::Fast));
+        assert_eq!(decoded.recent[0].fast, Some(FastMode::Ultrafast));
         assert_eq!(decoded.sessions[0].rate(), snapshot.sessions[0].rate());
         assert_eq!(decoded.recent[0].http_status, Some(200));
     }
 
     #[test]
     fn snapshot_deserialization_accepts_legacy_and_newer_fields() {
-        let snapshot: MonitorSnapshot = MonitorHandle::default().snapshot().into();
+        let monitor = MonitorHandle::default();
+        monitor.request_started("active", None, None, EndpointKind::Messages);
+        monitor.request_started("done", None, None, EndpointKind::CountTokens);
+        monitor.request_completed("done", 200, Some(11), None);
+        let snapshot: MonitorSnapshot = monitor.snapshot().into();
         let mut legacy = serde_json::to_value(&snapshot).unwrap();
+        assert!(legacy["active"][0].get("fast").is_none());
+        assert!(legacy["recent"][0].get("fast").is_none());
         legacy.as_object_mut().unwrap().remove("snapshot_at");
         let decoded: MonitorSnapshot = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.active[0].fast, None);
+        assert_eq!(decoded.recent[0].fast, None);
         assert!(decoded.snapshot_at >= snapshot.started_at);
 
         let mut newer = serde_json::to_value(&snapshot).unwrap();

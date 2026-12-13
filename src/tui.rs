@@ -2,9 +2,9 @@ mod layout;
 
 use layout::{
     CODE_WIDTH, COUNT_WIDTH, ColumnSpec, DURATION_WIDTH, EFFORT_WIDTH, ENDPOINT_WIDTH, ERROR_WIDTH,
-    ID_WIDTH, LayoutTier, MODEL_MEDIUM_WIDTH, MODEL_NARROW_WIDTH, MODEL_WIDE_WIDTH,
-    PROJECT_MEDIUM_WIDTH, PROJECT_WIDE_WIDTH, PROVIDER_WIDTH, RATE_WIDTH, STATUS_WIDTH, TIME_WIDTH,
-    TOKEN_WIDTH,
+    FAST_WIDTH, ID_WIDTH, LayoutTier, MODEL_MEDIUM_WIDTH, MODEL_NARROW_WIDTH, MODEL_WIDE_WIDTH,
+    NARROW_DURATION_WIDTH, NARROW_RATE_WIDTH, NARROW_TOKEN_WIDTH, PROJECT_MEDIUM_WIDTH,
+    PROJECT_WIDE_WIDTH, PROVIDER_WIDTH, RATE_WIDTH, STATUS_WIDTH, TIME_WIDTH, TOKEN_WIDTH,
 };
 
 use std::{
@@ -32,7 +32,7 @@ use tokio::sync::oneshot;
 
 use crate::{
     monitor::{
-        MockMonitor, MonitorHandle, SESSION_TOKEN_BUCKET_SECS,
+        FastMode, MockMonitor, MonitorHandle, SESSION_TOKEN_BUCKET_SECS,
         snapshot::{
             ActiveSnapshot, CompletedSnapshot, MonitorSnapshot, SessionSnapshot, SnapshotUpdate,
         },
@@ -597,6 +597,23 @@ fn text_cell(value: impl Into<String>) -> Cell<'static> {
     Cell::from(Span::styled(value.into(), Style::default().fg(DIM_WHITE)))
 }
 
+fn fast_label(mode: Option<FastMode>) -> &'static str {
+    match mode {
+        Some(FastMode::Fast) => "x2",
+        Some(FastMode::Ultrafast) => "x3",
+        None => "-",
+    }
+}
+
+fn fast_cell(mode: Option<FastMode>) -> Cell<'static> {
+    let color = match mode {
+        Some(FastMode::Fast) => TEAL,
+        Some(FastMode::Ultrafast) => PURPLE,
+        None => DIM,
+    };
+    Cell::from(Span::styled(fast_label(mode), Style::default().fg(color)))
+}
+
 fn model_cell(value: Option<&str>, width: usize) -> Cell<'static> {
     text_cell(ellipsize(value.unwrap_or("-"), width))
 }
@@ -989,6 +1006,7 @@ enum ActiveColumn {
     Model,
     Target,
     Effort,
+    Fast,
     Endpoint,
     Input,
     Output,
@@ -1007,6 +1025,7 @@ fn active_columns(tier: LayoutTier) -> Vec<ColumnSpec<ActiveColumn>> {
             ColumnSpec::fixed(C::Provider, "Provider", Alignment::Left, PROVIDER_WIDTH),
             ColumnSpec::fixed(C::Model, "Model", Alignment::Left, MODEL_WIDE_WIDTH),
             ColumnSpec::fixed(C::Effort, "Effort", Alignment::Left, EFFORT_WIDTH),
+            ColumnSpec::fixed(C::Fast, "Fast", Alignment::Left, FAST_WIDTH),
             ColumnSpec::flex(C::Endpoint, "Endpoint", Alignment::Left, 1),
             ColumnSpec::fixed(C::Input, "In", Alignment::Right, TOKEN_WIDTH),
             ColumnSpec::fixed(C::Output, "Out", Alignment::Right, TOKEN_WIDTH),
@@ -1021,6 +1040,7 @@ fn active_columns(tier: LayoutTier) -> Vec<ColumnSpec<ActiveColumn>> {
             ColumnSpec::fixed(C::Provider, "Provider", Alignment::Left, PROVIDER_WIDTH),
             ColumnSpec::flex(C::Model, "Model", Alignment::Left, 1),
             ColumnSpec::fixed(C::Effort, "Effort", Alignment::Left, EFFORT_WIDTH),
+            ColumnSpec::fixed(C::Fast, "Fast", Alignment::Left, FAST_WIDTH),
             ColumnSpec::fixed(C::Endpoint, "Endpoint", Alignment::Left, ENDPOINT_WIDTH),
             ColumnSpec::fixed(C::Rate, "Rate", Alignment::Right, RATE_WIDTH),
             ColumnSpec::fixed(C::Elapsed, "Elapsed", Alignment::Right, DURATION_WIDTH),
@@ -1031,6 +1051,7 @@ fn active_columns(tier: LayoutTier) -> Vec<ColumnSpec<ActiveColumn>> {
             ColumnSpec::fixed(C::Provider, "Provider", Alignment::Left, PROVIDER_WIDTH),
             ColumnSpec::flex(C::Model, "Model", Alignment::Left, 1),
             ColumnSpec::fixed(C::Effort, "Effort", Alignment::Left, EFFORT_WIDTH),
+            ColumnSpec::fixed(C::Fast, "Fast", Alignment::Left, FAST_WIDTH),
             ColumnSpec::fixed(C::Endpoint, "Endpoint", Alignment::Left, ENDPOINT_WIDTH),
             ColumnSpec::fixed(C::Rate, "Rate", Alignment::Right, RATE_WIDTH),
             ColumnSpec::fixed(C::Elapsed, "Elapsed", Alignment::Right, DURATION_WIDTH),
@@ -1041,6 +1062,7 @@ fn active_columns(tier: LayoutTier) -> Vec<ColumnSpec<ActiveColumn>> {
             ColumnSpec::fixed(C::Provider, "Provider", Alignment::Left, PROVIDER_WIDTH),
             ColumnSpec::flex(C::Model, "Model", Alignment::Left, 1),
             ColumnSpec::fixed(C::Effort, "Effort", Alignment::Left, EFFORT_WIDTH),
+            ColumnSpec::fixed(C::Fast, "Fast", Alignment::Left, FAST_WIDTH),
             ColumnSpec::fixed(C::Rate, "Rate", Alignment::Right, RATE_WIDTH),
             ColumnSpec::fixed(C::Elapsed, "Elapsed", Alignment::Right, DURATION_WIDTH),
         ],
@@ -1048,6 +1070,8 @@ fn active_columns(tier: LayoutTier) -> Vec<ColumnSpec<ActiveColumn>> {
             ColumnSpec::fixed(C::Started, "Started", Alignment::Left, TIME_WIDTH),
             ColumnSpec::fixed(C::Status, "Status", Alignment::Left, STATUS_WIDTH),
             ColumnSpec::flex(C::Target, "Target", Alignment::Left, 1),
+            ColumnSpec::fixed(C::Effort, "Effort", Alignment::Left, EFFORT_WIDTH),
+            ColumnSpec::fixed(C::Fast, "Fast", Alignment::Left, FAST_WIDTH),
             ColumnSpec::fixed(C::Elapsed, "Elapsed", Alignment::Right, DURATION_WIDTH),
         ],
     }
@@ -1095,6 +1119,7 @@ fn render_active(
                         target_cell(request.provider.as_deref(), request.model.as_deref(), width)
                     }
                     ActiveColumn::Effort => text_cell(request.effort.as_deref().unwrap_or("-")),
+                    ActiveColumn::Fast => fast_cell(request.fast),
                     ActiveColumn::Endpoint => muted_cell(request.endpoint.label()),
                     ActiveColumn::Input => number_cell(token_value(request.input_tokens)),
                     ActiveColumn::Output => number_cell(token_value(request.output_tokens)),
@@ -1121,6 +1146,7 @@ enum RecentColumn {
     Model,
     Target,
     Effort,
+    Fast,
     Endpoint,
     Latency,
     Rate,
@@ -1136,11 +1162,12 @@ fn recent_columns(tier: LayoutTier) -> Vec<ColumnSpec<RecentColumn>> {
         LayoutTier::Wide => vec![
             ColumnSpec::fixed(C::Finished, "Finished", Alignment::Left, TIME_WIDTH),
             ColumnSpec::fixed(C::Code, "Code", Alignment::Right, CODE_WIDTH),
-            ColumnSpec::fixed(C::Project, "Project", Alignment::Left, PROJECT_WIDE_WIDTH),
+            ColumnSpec::fixed(C::Project, "Project", Alignment::Left, PROJECT_MEDIUM_WIDTH),
             ColumnSpec::fixed(C::Session, "Session", Alignment::Left, ID_WIDTH),
             ColumnSpec::fixed(C::Provider, "Provider", Alignment::Left, PROVIDER_WIDTH),
             ColumnSpec::fixed(C::Model, "Model", Alignment::Left, MODEL_WIDE_WIDTH),
             ColumnSpec::fixed(C::Effort, "Effort", Alignment::Left, EFFORT_WIDTH),
+            ColumnSpec::fixed(C::Fast, "Fast", Alignment::Left, FAST_WIDTH),
             ColumnSpec::fixed(C::Endpoint, "Endpoint", Alignment::Left, ENDPOINT_WIDTH),
             ColumnSpec::fixed(C::Latency, "Latency", Alignment::Right, DURATION_WIDTH),
             ColumnSpec::fixed(C::Rate, "Rate", Alignment::Right, RATE_WIDTH),
@@ -1156,6 +1183,7 @@ fn recent_columns(tier: LayoutTier) -> Vec<ColumnSpec<RecentColumn>> {
             ColumnSpec::fixed(C::Provider, "Provider", Alignment::Left, PROVIDER_WIDTH),
             ColumnSpec::flex(C::Model, "Model", Alignment::Left, 1),
             ColumnSpec::fixed(C::Effort, "Effort", Alignment::Left, EFFORT_WIDTH),
+            ColumnSpec::fixed(C::Fast, "Fast", Alignment::Left, FAST_WIDTH),
             ColumnSpec::fixed(C::Latency, "Latency", Alignment::Right, DURATION_WIDTH),
             ColumnSpec::fixed(C::Rate, "Rate", Alignment::Right, RATE_WIDTH),
             ColumnSpec::fixed(C::Input, "In", Alignment::Right, TOKEN_WIDTH),
@@ -1168,6 +1196,7 @@ fn recent_columns(tier: LayoutTier) -> Vec<ColumnSpec<RecentColumn>> {
             ColumnSpec::fixed(C::Provider, "Provider", Alignment::Left, PROVIDER_WIDTH),
             ColumnSpec::flex(C::Model, "Model", Alignment::Left, 1),
             ColumnSpec::fixed(C::Effort, "Effort", Alignment::Left, EFFORT_WIDTH),
+            ColumnSpec::fixed(C::Fast, "Fast", Alignment::Left, FAST_WIDTH),
             ColumnSpec::fixed(C::Latency, "Latency", Alignment::Right, DURATION_WIDTH),
             ColumnSpec::fixed(C::Rate, "Rate", Alignment::Right, RATE_WIDTH),
             ColumnSpec::fixed(C::Input, "In", Alignment::Right, TOKEN_WIDTH),
@@ -1179,16 +1208,25 @@ fn recent_columns(tier: LayoutTier) -> Vec<ColumnSpec<RecentColumn>> {
             ColumnSpec::fixed(C::Code, "Code", Alignment::Right, CODE_WIDTH),
             ColumnSpec::fixed(C::Provider, "Provider", Alignment::Left, PROVIDER_WIDTH),
             ColumnSpec::flex(C::Model, "Model", Alignment::Left, 1),
-            ColumnSpec::fixed(C::Latency, "Latency", Alignment::Right, DURATION_WIDTH),
-            ColumnSpec::fixed(C::Rate, "Rate", Alignment::Right, RATE_WIDTH),
-            ColumnSpec::fixed(C::Input, "In", Alignment::Right, TOKEN_WIDTH),
-            ColumnSpec::fixed(C::Output, "Out", Alignment::Right, TOKEN_WIDTH),
+            ColumnSpec::fixed(C::Effort, "Effort", Alignment::Left, EFFORT_WIDTH),
+            ColumnSpec::fixed(C::Fast, "Fast", Alignment::Left, FAST_WIDTH),
+            ColumnSpec::fixed(
+                C::Latency,
+                "Latency",
+                Alignment::Right,
+                NARROW_DURATION_WIDTH,
+            ),
+            ColumnSpec::fixed(C::Rate, "Rate", Alignment::Right, NARROW_RATE_WIDTH),
+            ColumnSpec::fixed(C::Input, "In", Alignment::Right, NARROW_TOKEN_WIDTH),
+            ColumnSpec::fixed(C::Output, "Out", Alignment::Right, NARROW_TOKEN_WIDTH),
             ColumnSpec::fixed(C::Error, "!", Alignment::Right, ERROR_WIDTH),
         ],
         LayoutTier::Emergency => vec![
             ColumnSpec::fixed(C::Finished, "Finished", Alignment::Left, TIME_WIDTH),
             ColumnSpec::fixed(C::Code, "Code", Alignment::Right, CODE_WIDTH),
             ColumnSpec::flex(C::Target, "Target", Alignment::Left, 1),
+            ColumnSpec::fixed(C::Effort, "Effort", Alignment::Left, EFFORT_WIDTH),
+            ColumnSpec::fixed(C::Fast, "Fast", Alignment::Left, FAST_WIDTH),
             ColumnSpec::fixed(C::Latency, "Latency", Alignment::Right, DURATION_WIDTH),
             ColumnSpec::fixed(C::Error, "!", Alignment::Right, ERROR_WIDTH),
         ],
@@ -1248,6 +1286,7 @@ fn render_recent(
                         target_cell(request.provider.as_deref(), request.model.as_deref(), width)
                     }
                     RecentColumn::Effort => text_cell(request.effort.as_deref().unwrap_or("-")),
+                    RecentColumn::Fast => fast_cell(request.fast),
                     RecentColumn::Endpoint => muted_cell(request.endpoint.label()),
                     RecentColumn::Latency => number_cell(format_duration(request.latency)),
                     RecentColumn::Rate => rate_cell(request.rate().label()),
@@ -1480,6 +1519,7 @@ fn render_request_detail(
             detail_line("provider", request.provider.as_deref().unwrap_or("-"), TEAL),
             detail_line("model", request.model.as_deref().unwrap_or("-"), DIM_WHITE),
             detail_line("effort", request.effort.as_deref().unwrap_or("-"), YELLOW),
+            detail_line("fast", fast_label(request.fast), TEAL),
             detail_line("latency", format_duration(request.latency), DIM_WHITE),
             detail_line("rate", request.rate().label(), TEAL),
             detail_line("input tokens", token_value(request.input_tokens), DIM_WHITE),
@@ -2010,6 +2050,50 @@ mod tests {
         assert!(wide.contains("Session"), "{wide}");
         assert!(wide.contains("In"), "{wide}");
         assert!(wide.contains("Out"), "{wide}");
+    }
+
+    #[test]
+    fn both_request_tables_show_each_requests_fast_mode_after_effort() {
+        let monitor = MonitorHandle::new(8);
+        let requests = [
+            ("fast", Some(FastMode::Fast)),
+            ("ultrafast", Some(FastMode::Ultrafast)),
+            ("regular", None),
+        ];
+        for (id, mode) in requests {
+            monitor.request_started(id, Some("shared".into()), None, EndpointKind::Responses);
+            monitor.provider_selected(id, "codex", "gpt-6.2-sol", Some("max".into()));
+            monitor.fast_mode_selected(id, mode);
+        }
+        let active: MonitorSnapshot = monitor.snapshot().into();
+        for (id, _) in requests {
+            monitor.request_completed(id, 200, Some(10), Some(5));
+        }
+        let recent: MonitorSnapshot = monitor.snapshot().into();
+        for width in [60, 77, 78, 80, 90, 120, 154, 180] {
+            let running = draw(width, 7, |frame| {
+                render_active(frame, frame.area(), &active.active, 0)
+            });
+            let finished = draw(width, 7, |frame| {
+                render_recent(frame, frame.area(), &recent.recent, 0, false)
+            });
+            for buffer in [running, finished] {
+                let (x, y) = placeholder_position(&buffer, "Effort Fast")
+                    .unwrap_or_else(|| panic!("width {width}\n{}", buffer_text(&buffer)));
+                let fast = x + EFFORT_WIDTH + 1;
+                let mut labels = (1..=3)
+                    .map(|row| {
+                        (fast..fast + FAST_WIDTH)
+                            .map(|col| buffer[(col, y + row)].symbol())
+                            .collect::<String>()
+                            .trim()
+                            .to_owned()
+                    })
+                    .collect::<Vec<_>>();
+                labels.sort();
+                assert_eq!(labels, ["-", "x2", "x3"], "{}", buffer_text(&buffer));
+            }
+        }
     }
 
     #[test]
