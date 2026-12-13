@@ -334,6 +334,10 @@ impl Provider for AnthropicProvider {
     }
 
     async fn handle_messages(&self, body: MessagesRequest, ctx: RequestContext) -> Response {
+        if let Some(monitor) = &ctx.monitor {
+            let speed = body.extra.get("speed").and_then(Value::as_str);
+            monitor.fast_mode_selected(&ctx.req_id, crate::monitor::FastMode::from_wire(speed));
+        }
         self.relay(body, ctx).await
     }
 

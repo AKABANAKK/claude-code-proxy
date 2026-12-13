@@ -220,6 +220,39 @@ async fn persistent_upstream(
 }
 
 #[tokio::test]
+async fn monitor_records_anthropic_speed_for_each_message() {
+    use crate::monitor::{EndpointKind, FastMode, MonitorHandle};
+
+    let (base_url, _peers, server) = persistent_upstream(false).await;
+    let provider = AnthropicProvider {
+        base_url,
+        accounts: AccountRelay::with_pool(None),
+    };
+    let monitor = MonitorHandle::default();
+    for (speed, expected) in [
+        ("fast", Some(FastMode::Fast)),
+        ("ultrafast", Some(FastMode::Ultrafast)),
+        ("standard", None),
+    ] {
+        let mut ctx = relay_context();
+        ctx.req_id = speed.to_owned();
+        ctx.monitor = Some(monitor.clone());
+        monitor.request_started(&ctx.req_id, None, None, EndpointKind::Messages);
+        let raw = &mut ctx.passthrough.as_mut().unwrap().raw_body;
+        let mut body: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        body["speed"] = speed.into();
+        *raw = body.to_string().into();
+        let body = serde_json::from_value(body).unwrap();
+        let response = provider.handle_messages(body, ctx).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(monitor.snapshot().active[0].fast, expected);
+        monitor.request_completed(speed, 200, None, None);
+        assert_eq!(monitor.snapshot().recent[0].fast, expected);
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn relays_use_separate_connections_with_and_without_registered_accounts() {
     for pool in [None, Some(registered_pool())] {
         let (base_url, mut peers, server) = persistent_upstream(false).await;

@@ -17,6 +17,24 @@ pub const SESSION_OUTPUT_HISTORY_BUCKETS: u64 = 60 * 60 / SESSION_TOKEN_BUCKET_S
 const SESSION_USAGE_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 const SESSION_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Speed requested upstream for a single request, independent of reasoning effort.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FastMode {
+    Fast,
+    Ultrafast,
+}
+
+impl FastMode {
+    pub(crate) fn from_wire(value: Option<&str>) -> Option<Self> {
+        match value {
+            Some("fast" | "priority") => Some(Self::Fast),
+            Some("ultrafast") => Some(Self::Ultrafast),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EndpointKind {
@@ -95,6 +113,10 @@ pub enum MonitorEvent {
         request_id: String,
         model: String,
     },
+    FastModeSelected {
+        request_id: String,
+        mode: FastMode,
+    },
     CompactionStarted {
         request_id: String,
     },
@@ -146,6 +168,7 @@ pub struct ActiveRequest {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub fast: Option<FastMode>,
     pub endpoint: EndpointKind,
     pub started_at: SystemTime,
     started_instant: Instant,
@@ -188,6 +211,7 @@ pub struct CompletedRequest {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub fast: Option<FastMode>,
     pub endpoint: EndpointKind,
     pub started_at: SystemTime,
     pub finished_at: SystemTime,
@@ -413,6 +437,15 @@ impl MonitorHandle {
         });
     }
 
+    pub(crate) fn fast_mode_selected(&self, request_id: &str, mode: Option<FastMode>) {
+        if let Some(mode) = mode {
+            self.publish(MonitorEvent::FastModeSelected {
+                request_id: request_id.to_owned(),
+                mode,
+            });
+        }
+    }
+
     pub fn compaction_started(&self, request_id: impl Into<String>) {
         self.publish(MonitorEvent::CompactionStarted {
             request_id: request_id.into(),
@@ -523,6 +556,7 @@ impl MonitorStore {
                         provider: None,
                         model: None,
                         effort: None,
+                        fast: None,
                         endpoint,
                         started_at: SystemTime::now(),
                         started_instant: Instant::now(),
@@ -577,6 +611,11 @@ impl MonitorStore {
                         Some(incoming) => incoming,
                         None => model,
                     });
+                }
+            }
+            MonitorEvent::FastModeSelected { request_id, mode } => {
+                if let Some(active) = self.active.get_mut(&request_id) {
+                    active.fast = Some(mode);
                 }
             }
             MonitorEvent::CompactionStarted { request_id } => {
@@ -795,6 +834,7 @@ impl MonitorStore {
                 provider: None,
                 model: None,
                 effort: None,
+                fast: None,
                 endpoint: EndpointKind::Messages,
                 started_at: SystemTime::now(),
                 started_instant: Instant::now(),
@@ -828,6 +868,7 @@ impl MonitorStore {
             provider: active.provider,
             model: active.model,
             effort: active.effort,
+            fast: active.fast,
             endpoint: active.endpoint,
             started_at: active.started_at,
             finished_at: SystemTime::now(),
@@ -1384,6 +1425,7 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
             provider: Some("codex".to_string()),
             model: Some("gpt-5.6-sol".to_string()),
             effort: None,
+            fast: None,
             endpoint: EndpointKind::Messages,
             started_at: SystemTime::UNIX_EPOCH,
             finished_at: SystemTime::UNIX_EPOCH + latency,

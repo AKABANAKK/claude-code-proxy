@@ -31,6 +31,12 @@ In an attached dashboard, `q` and `Ctrl-C` detach immediately and leave the serv
 - Paths to traffic captures when capture is enabled
 - Configuration overrides and a ready-to-copy Claude Code setup
 
+In **Active requests** and **Recent requests**, **Fast** follows **Effort**.
+It shows `x2` for Fast (including Codex `priority`), `x3` for Ultrafast, and
+`-` when no fast mode is reported. For both Claude Code and Codex, the label
+reflects the mode requested upstream after model and configuration overrides.
+**Rate** shows measured throughput.
+
 An Anthropic upstream 429 shows the account that returned the final response,
 the attempt count, and the provider's error type and message. It also includes
 any reported retry delay, representative claim, and upstream request ID. Press
