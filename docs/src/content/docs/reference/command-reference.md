@@ -136,11 +136,12 @@ still takes precedence. With no registrations at startup the listener uses the
 current Codex CLI login. The regular `serve` and `codex auth status` commands keep
 their existing credential paths.
 
-Accounts with confirmed weekly capacity come first, then accounts without
-a current observation. The proxy chooses the highest priority in that group.
-At equal priority it chooses the highest weekly usage below 98% and continues
-using the selected account even if a peer's usage rises above it. Priority
-edits and `accounts update` take effect on the next request. Invalid logins and
+The proxy keeps the current login while it has confirmed weekly capacity,
+even if priorities change or a higher-priority login recovers. It also keeps
+the current eligible login when no login has confirmed capacity.
+For the first login or a replacement, the proxy prefers confirmed capacity,
+then higher priority, then higher weekly usage below 98%. It checks for
+priority edits and usage updates before each request. Invalid logins and
 accounts waiting for a reset are skipped. Only weekly usage counts.
 
 At 98% or higher, the proxy waits until the weekly reset time. If that time
@@ -169,8 +170,8 @@ claude-code-proxy anthropic accounts remove <name>
 `add` prompts for one token on standard input; the token is not a command-line
 argument. Names must be nonempty and unique. Priorities are integers from 0 to
 100 and default to 0, including for existing registrations. `set-priority`
-updates a registered account. The new value takes effect on the next Claude
-request. `list` displays an aligned table with the following sortable columns.
+changes the order for the next account selection without interrupting the
+current account. `list` displays an aligned table with the following sortable columns.
 
 | Column | Content | Comparison |
 | --- | --- | --- |
@@ -183,14 +184,14 @@ request. `list` displays an aligned table with the following sortable columns.
 | `added_at` | Registration date | Full registration timestamp |
 
 `list` defaults to the proxy's selection order using the latest saved usage.
-Accounts with confirmed capacity appear first. If the current account still has
-confirmed capacity at the highest priority, it stays first until it reaches the
-configured threshold or loses eligibility or priority. The other accounts are
+Accounts with confirmed capacity appear first. The current account stays first
+while it has confirmed capacity, regardless of priority. The other accounts are
 sorted by priority descending, then by the higher usage of `7d` and `7d_oi`
 descending. If their maximum usage ties, the higher usage in the other window
 comes first. One current window is enough to rank an account.
-Accounts with both windows unknown follow
-all accounts with confirmed capacity, ordered by priority descending.
+Accounts with both windows unknown follow all accounts with confirmed capacity,
+ordered by priority descending. If all eligible accounts have unknown usage,
+the current eligible account stays first.
 For equal ranks, the list follows registration order from the current account
 with wraparound, as the proxy does when moving to the next candidate.
 Temporarily blocked accounts follow in recovery order, with unknown recovery

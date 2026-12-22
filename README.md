@@ -124,9 +124,11 @@ claude-code-proxy codex accounts list
 claude-code-proxy codex accounts set-priority personal 100
 ```
 
-Start the dedicated listener with `claude-code-proxy codex serve`. It checks
-weekly capacity and priority on each request. At equal priority it chooses
-the login with the least weekly allowance left and keeps using it until 98%.
+Start the dedicated listener with `claude-code-proxy codex serve`. It keeps
+the current eligible login while weekly usage is below 98%, even if a
+higher-priority login becomes available. For the first login or a replacement,
+it prefers confirmed capacity, then higher priority, then the least weekly
+allowance left.
 See [Codex accounts](docs/src/content/docs/reference/command-reference.md#codex-accounts)
 for usage, recovery and account removal.
 
@@ -182,18 +184,17 @@ in normally, with `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_API_KEY` unset. Restart
 the proxy after adding or removing accounts. Once accounts are registered, the
 proxy replaces the forwarded `Authorization` header with the selected token.
 
-For each Claude request, the proxy checks weekly capacity and priority
-(0–100, default 0). It keeps the current account while it has confirmed
-capacity at the highest available priority, even if another account at that
-priority reports higher usage.
+For each Claude request, the proxy checks weekly capacity. It keeps the
+current account while it has confirmed capacity, even if priorities change
+or a higher-priority account recovers.
 
-At startup or when a new account is needed, the proxy chooses the account
-with the least weekly allowance left at that priority. It compares the higher
-usage of `7d` and `7d_oi` first, then the other window. One observed window is
-enough. Accounts with both usages unknown follow those with confirmed capacity.
+For the first request or when a replacement is needed, the proxy prefers
+confirmed capacity, then higher priority (0–100, default 0), then the least
+weekly allowance left. It compares the higher usage of `7d` and `7d_oi` first,
+then the other window. One observed window is enough to confirm capacity.
+If all eligible accounts have unknown usage, the proxy keeps the current one.
 Equal ranks follow registration order from the current account.
-`CCP_ANTHROPIC_ACTIVE_ACCOUNT=work` breaks a tie at startup. Priority edits apply
-to the next Claude request.
+`CCP_ANTHROPIC_ACTIVE_ACCOUNT=work` breaks a tie at startup.
 
 `anthropic accounts list` shows accounts in this selection order using saved
 usage. Blocked accounts follow in order of recovery, and invalid accounts appear last.

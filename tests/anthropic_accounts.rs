@@ -1635,19 +1635,19 @@ async fn monitor_reports_upstream_429_details_and_preserves_the_wire_response() 
 }
 
 #[tokio::test]
-async fn running_proxy_and_list_keep_the_current_account_until_failover_at_equal_priority() {
+async fn running_proxy_and_list_keep_the_current_account_across_priority_changes() {
     use std::time::Duration;
     use tokio::io::AsyncWriteExt;
 
     let config = TempDir::new().unwrap();
     let accounts = [
-        ("second", "100"),
+        ("second", "80"),
         ("third", "0"),
-        ("tied", "100"),
+        ("tied", "80"),
         ("unknown", "100"),
         ("limited", "100"),
         ("limited-oi", "100"),
-        ("first", "100"),
+        ("first", "80"),
     ];
     for (name, priority) in accounts {
         anthropic_accounts_command(&config, &["add", name, "--priority", priority])
@@ -1711,15 +1711,7 @@ async fn running_proxy_and_list_keep_the_current_account_until_failover_at_equal
         .unwrap();
     for message in ["before", "after", "retry"] {
         if message == "after" {
-            // Selection is persisted in the background. Let the CLI see it
-            // before a more heavily used peer moves into the same priority.
-            tokio::time::timeout(Duration::from_secs(3), async {
-                while !listed_account(&list_output(&config), "first").contains("[稼働中]") {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .unwrap();
+            wait_for_active_account(&config, "first").await;
             anthropic_accounts_command(&config, &["set-priority", "third", "100"])
                 .unwrap()
                 .assert()
@@ -1782,6 +1774,17 @@ async fn running_proxy_and_list_keep_the_current_account_until_failover_at_equal
     );
 }
 
+async fn wait_for_active_account(config: &TempDir, name: &str) {
+    use std::time::Duration;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !listed_account(&list_output(config), name).contains("[稼働中]") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn running_proxy_reloads_changed_switch_threshold_before_selection() {
     use std::time::Duration;
@@ -1836,10 +1839,11 @@ async fn running_proxy_reloads_changed_switch_threshold_before_selection() {
         ["second", "first"]
     );
     request().send().await.unwrap().bytes().await.unwrap();
+    wait_for_active_account(&config, "second").await;
     std::fs::write(&config_file, r#"{"anthropic":{"switchThreshold":0.98}}"#).unwrap();
     assert_eq!(
         listed_account_names(&list_output(&config)),
-        ["first", "second"]
+        ["second", "first"]
     );
     request().send().await.unwrap().bytes().await.unwrap();
     let messages = tokio::time::timeout(Duration::from_secs(5), mock)
@@ -1852,8 +1856,8 @@ async fn running_proxy_reloads_changed_switch_threshold_before_selection() {
         "the lowered threshold must apply before selecting the next account"
     );
     assert!(
-        messages[2].contains("Bearer test-token-first\r\n"),
-        "the recovered higher-priority account must serve the next request"
+        messages[2].contains("Bearer test-token-second\r\n"),
+        "recovery of a higher-priority account must preserve the current account"
     );
 }
 
@@ -1862,7 +1866,7 @@ async fn update_refreshes_all_accounts_and_preserves_selection() {
     let config = TempDir::new().unwrap();
     let names = ["first", "second", "third", "fourth", "fifth", "sixth"];
     register_probe_fixture(&config, &names);
-    anthropic_accounts_command(&config, &["set-priority", "third", "50"])
+    anthropic_accounts_command(&config, &["set-priority", "fourth", "50"])
         .unwrap()
         .assert()
         .success();
@@ -1905,7 +1909,7 @@ async fn update_refreshes_all_accounts_and_preserves_selection() {
     );
     assert_eq!(
         listed_account_names(&stdout),
-        ["third", "fourth", "fifth", "sixth", "first", "second"]
+        ["second", "fourth", "fifth", "sixth", "first", "third"]
     );
     assert!(listed_account(&stdout, "second").contains("[稼働中]"));
     assert_eq!(
