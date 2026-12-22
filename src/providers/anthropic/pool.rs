@@ -43,11 +43,12 @@ pub(super) enum AccountRank {
 }
 
 impl AccountRank {
-    /// Keep a current weekly allowance until it runs out. A change in usage
-    /// alone cannot displace it, but a higher priority or a block still can.
+    /// Priority ranks replacements. Keep an unobserved account only while
+    /// no eligible account has confirmed weekly capacity.
     pub(super) fn can_continue(self, best: Self) -> bool {
-        matches!((self, best),
-            (Self::Available(current, ..), Self::Available(top, ..)) if current == top
+        matches!(
+            (self, best),
+            (Self::Available(..), Self::Available(..)) | (Self::Unobserved(_), Self::Unobserved(_))
         )
     }
 
@@ -227,8 +228,8 @@ impl AccountPool {
         }
     }
 
-    /// Keep the current account at the highest available priority. When a new
-    /// account is needed, prefer the one with the least weekly allowance left.
+    /// Keep the current account while it has capacity. Rank replacements by
+    /// priority, then by the least weekly allowance left.
     pub fn active(&mut self, now_unix_secs: u64) -> Option<PoolAccount> {
         self.active = self.next_account_index(now_unix_secs, &[])?;
         Some(self.accounts[self.active].account.clone())
@@ -601,8 +602,9 @@ impl AccountPool {
                     })
                 }),
             );
-            // The startup cursor breaks ties but does not count as a selection.
-            if self.last_used == Some(index) {
+            // The startup cursor only breaks ties. After the first request,
+            // active() can advance the cursor before the next request is sent.
+            if index == self.active && self.last_used.is_some() {
                 current = Some((index, rank));
             }
             if best.is_none_or(|(_, best_rank)| rank > best_rank) {
@@ -1012,6 +1014,13 @@ mod tests {
                 .unwrap()
                 .account
                 .name,
+            "reserve"
+        );
+        assert_eq!(
+            pool.select(EARLY_RECOVERY_UNIX_SECS, &["reserve".into()])
+                .unwrap()
+                .account
+                .name,
             "peer"
         );
     }
@@ -1123,8 +1132,12 @@ mod tests {
             },
         ];
         pool.update_priorities(&registered);
-        let next = pool.select(NOW_UNIX_SECS, &[]).unwrap();
+        let continued = pool.select(NOW_UNIX_SECS, &[]).unwrap();
+        assert_eq!(continued.account, in_flight.account);
+        assert_eq!(continued.account_use, AccountUse::Continued);
+        let next = pool.select(NOW_UNIX_SECS, &["first".into()]).unwrap();
         assert_eq!(next.account.name, "second");
+        assert_eq!(next.account.priority, registered[0].priority);
         pool.observe(
             &in_flight,
             StatusCode::UNAUTHORIZED,

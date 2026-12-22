@@ -93,7 +93,7 @@ impl AccountColumn {
 
 fn accounts_sort_help() -> String {
     format!(
-        "Defaults to the proxy's account selection order. Among accounts with confirmed capacity at the highest priority, keep the active account or choose the highest weekly usage.\n\
+        "Defaults to the proxy's account selection order. Keep the active account while it has capacity. Rank replacements by priority, then by highest weekly usage.\n\
          To sort by one column, use <column>:asc or <column>:desc.\n\
          Columns: {}.\n\
          Usage columns sort numerically, dates chronologically, and name/status by text.\n\

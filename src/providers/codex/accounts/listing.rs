@@ -206,8 +206,7 @@ impl Row {
 }
 
 fn selection_order(rows: &mut [Row], current: Option<&str>) {
-    // Equal candidates are visited in registration order, starting at the
-    // current login. A priority change still takes effect on the next request.
+    // Equal candidates are visited in registration order from the current login.
     if let Some(i) = rows
         .iter()
         .position(|r| Some(r.account.id.as_str()) == current)
@@ -216,10 +215,12 @@ fn selection_order(rows: &mut [Row], current: Option<&str>) {
     }
     rows.sort_by(|a, b| a.compare(b, None));
     if let Some(best) = rows.first()
-        && let Some(index) = rows.iter().position(|r| {
-            Some(r.account.id.as_str()) == current
-                && r.availability == Availability::Ready
-                && r.account.priority == best.account.priority
+        && matches!(
+            best.availability,
+            Availability::Ready | Availability::Unobserved
+        )
+        && let Some(index) = rows.iter().position(|row| {
+            Some(row.account.id.as_str()) == current && row.availability == best.availability
         })
     {
         rows[..=index].rotate_right(1);

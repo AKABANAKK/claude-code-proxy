@@ -317,7 +317,7 @@ fn account(headers: &HeaderMap) -> &'static str {
 }
 
 #[tokio::test]
-async fn listener_checks_priority_on_each_request_and_keeps_an_equal_priority_login_until_98() {
+async fn listener_keeps_the_current_login_across_priority_changes_until_98() {
     let h = Homes::setup();
     h.usage("二", 90.0);
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -378,12 +378,48 @@ async fn listener_checks_priority_on_each_request_and_keeps_an_equal_priority_lo
     );
     h.usage("one", 12.0);
     h.run(&["set-priority", "one", "100"], true);
-    assert_eq!(who("promoted").await, "first");
+    assert!(h.run(&["list"], true).contains("1. 二"));
+    assert!(h.run(&["list", "priority:desc"], true).contains("1. one"));
+    assert_eq!(who("promoted").await, "second");
+    assert_eq!(who("threshold").await, "second");
+    assert_eq!(who("next").await, "first");
+    h.usage("二", 60.0);
     h.login("first", "replacement");
     assert_eq!(who("invalidated").await, "second");
     assert!(h.run(&["list"], true).contains("認証無効"));
     h.login("second", "changed");
     assert_eq!(ask("invalid").send().await.unwrap().status(), 401);
+    service.abort();
+}
+
+#[tokio::test]
+async fn listener_keeps_an_unobserved_login_until_capacity_is_confirmed_elsewhere() {
+    let homes = Homes::new();
+    homes.register_pair();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_process, url, client) = homes.start(&upstream).await;
+    let app = Router::new().route(
+        "/responses",
+        post(|headers: HeaderMap| async move { Json(json!(account(&headers))) }),
+    );
+    let service = tokio::spawn(async move { axum::serve(upstream, app).await.unwrap() });
+    let selected = || async {
+        client
+            .post(format!("{url}/v1/responses"))
+            .json(&json!({"model":"gpt-6-sol","input":"ask"}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    assert_eq!(selected().await, "second");
+    homes.run(&["set-priority", "one", "100"], true);
+    assert!(homes.run(&["list"], true).contains("1. 二"));
+    assert_eq!(selected().await, "second");
+    homes.usage("one", 60.0);
+    assert_eq!(selected().await, "first");
     service.abort();
 }
 

@@ -197,10 +197,11 @@ missing or invalid. During a normal request, a 429 without a retry deadline or
 an exhausted weekly window excludes the account only for that request.
 When several blocks apply, the latest recovery time wins.
 
-For each Claude request, the proxy checks which accounts have confirmed capacity
-and the highest priority. It keeps the current account while it remains in that
-group, even if a peer's usage rises above it. At startup or when the current
-account leaves that group, the proxy prefers the highest usage in either weekly
+For each Claude request, the proxy keeps the current account while it has
+confirmed capacity, even if another account gains priority or recovers.
+If no eligible account has confirmed capacity, the proxy keeps the current
+eligible account. For the first request or a replacement, the proxy prefers
+confirmed capacity, then higher priority, then higher usage in either weekly
 window. A tie is resolved by usage in the other window, then registration order
 starting with the current account. One observed window is sufficient.
 Accounts with both usages unknown follow all confirmed candidates, in priority
@@ -208,7 +209,8 @@ order. An exhausted window whose reset time or fallback wait has elapsed needs
 a fresh observation to count toward the usage ranking.
 
 For example, suppose A and B have the same priority and have used 80% and
-60% respectively. The proxy selects A. If B later reaches 90%, A continues.
+60% respectively. The proxy selects A. If B later reaches 90% or receives
+a higher priority, the proxy continues using A.
 Once A reaches the default 98% threshold, the next request uses B if B is
 still eligible.
 
@@ -222,8 +224,8 @@ If none remain valid, subsequent requests forward Claude Code's original login.
 
 The proxy loads account names, tokens, and the initial account at startup.
 Restart after adding or removing an account or replacing a token. Use
-`anthropic accounts set-priority <name> <0-100>` to change the priority before
-the next request without restarting. File changes to `anthropic.switchThreshold` are applied before the
+`anthropic accounts set-priority <name> <0-100>` to change the order of
+replacement candidates without restarting. File changes to `anthropic.switchThreshold` are applied before the
 next Claude request and recompute usage blocks. Changing the threshold does not
 cancel an existing HTTP 429 retry deadline. Account selection and block state are held in memory.
 `anthropic accounts list` displays configured priorities and the latest saved usage observations.
