@@ -32,16 +32,21 @@ pub const MODEL_ALIASES: &[(&str, &str)] = &[
     ("haiku", "gpt-6-luna"),
     ("claude-haiku-4-5", "gpt-6-luna"),
     ("claude-haiku-4-5-20251001", "gpt-6-luna"),
+    ("claude-haiku-5-5", "gpt-6-luna"),
     ("sonnet", "gpt-5.6-terra"),
     ("claude-sonnet-4-6", "gpt-5.6-terra"),
     ("claude-sonnet-5", "gpt-5.6-terra"),
+    ("claude-sonnet-5-5", "gpt-5.6-terra"),
+    ("claude-sonnet-5-6", "gpt-5.6-terra"),
     ("opus", "gpt-6-sol"),
     ("claude-opus-4-7", "gpt-6-sol"),
     ("claude-opus-4-8", "gpt-6-sol"),
     ("claude-opus-5", "gpt-6-sol"),
     ("claude-opus-5-5", "gpt-6-sol"),
+    ("claude-opus-5-6", "gpt-6-sol"),
     ("fable", "gpt-6-sol"),
     ("claude-fable-5", "gpt-6-sol"),
+    ("claude-fable-5-2", "gpt-6-sol"),
 ];
 
 #[derive(Debug, Clone)]
@@ -262,6 +267,22 @@ pub fn is_valid_model_for_codex(model: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_code_model_ids_use_their_family_mapping_and_respect_overrides() {
+        for (model, target) in [
+            ("claude-haiku-5-5", "gpt-6-luna"),
+            ("claude-sonnet-5-5", "gpt-5.6-terra"),
+            ("claude-sonnet-5-6", "gpt-5.6-terra"),
+            ("claude-opus-5-6", "gpt-6-sol"),
+            ("claude-fable-5-2", "gpt-6-sol"),
+        ] {
+            assert_eq!(resolve_with_model_override(model, None).model, target);
+            assert!(is_allowed_model(target));
+            let pinned = resolve_with_model_override(model, Some("gpt-6-astra"));
+            assert_eq!(pinned.model, "gpt-6-astra");
+        }
+    }
 
     #[test]
     fn haiku_resolves_to_luna() {

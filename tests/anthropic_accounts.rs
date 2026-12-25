@@ -1693,6 +1693,9 @@ async fn running_proxy_and_list_keep_the_current_account_across_priority_changes
                 }
             }
             if body["max_tokens"] != 1 {
+                if message == "retry" {
+                    assert!(headers.starts_with("POST /v1/messages/test?beta=true HTTP/1.1"));
+                }
                 attempts.push((message.to_owned(), name));
             }
             let response = format!(
@@ -1747,8 +1750,13 @@ async fn running_proxy_and_list_keep_the_current_account_across_priority_changes
             listed_cell(&output, "limited-oi", "status"),
             "[リセット待ち]"
         );
+        let mut request_url = messages_url.clone();
+        if message == "retry" {
+            request_url.set_path("/v1/messages/test");
+            request_url.set_query(Some("beta=true"));
+        }
         let response = client
-            .post(messages_url.clone())
+            .post(request_url)
             .json(
                 &serde_json::json!({"model":"claude-fable-5-2", "max_tokens":16,
                 "messages":[{"role":"user","content":message}]}),
