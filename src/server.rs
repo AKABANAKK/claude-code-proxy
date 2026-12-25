@@ -55,6 +55,7 @@ mod codex_cli;
 const CLAUDE_AUTO_REVIEW_SYSTEM_PREFIX: &str =
     "You are a security monitor for autonomous AI coding agents.";
 const CODEX_AUTO_REVIEW_MODEL: &str = "gpt-6-luna";
+const MESSAGES_PATH: &str = "/v1/messages";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AutoReviewRoute {
@@ -325,10 +326,13 @@ pub fn app_with_features(
         images,
         transcriptions,
     });
+    let message_subpaths = post(handler_messages).fallback(fallback_handler);
     let router = Router::new()
         .route("/healthz", get(healthz))
         .route("/monitor", get(handler_monitor))
-        .route("/v1/messages", post(handler_messages))
+        .route(MESSAGES_PATH, post(handler_messages))
+        .route("/v1/messages/", message_subpaths.clone())
+        .route("/v1/messages/{*path}", message_subpaths)
         .route("/v1/messages/count_tokens", post(handler_count_tokens))
         .route("/v1/models", get(handler_models));
     let router = if features.responses_api {
@@ -464,7 +468,28 @@ async fn handler_models(
 }
 
 async fn handler_messages(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response {
+    if let Some(suffix) = req.uri().path().strip_prefix("/v1/messages/")
+        && !is_inference_subpath(suffix)
+    {
+        return fallback_handler(req.method().clone(), req.uri().clone()).await;
+    }
     dispatch_request(state, req, false).await
+}
+
+fn is_inference_subpath(suffix: &str) -> bool {
+    if suffix.is_empty() {
+        return true;
+    }
+    if matches!(suffix.split('/').next(), Some("batches" | "count_tokens")) {
+        return false;
+    }
+    // Keep the forwarded path under the messages endpoint after URL normalization.
+    suffix.split('/').all(|segment| {
+        !matches!(segment, "" | "." | "..")
+            && segment.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~')
+            })
+    })
 }
 
 async fn handler_count_tokens(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response {
@@ -1801,6 +1826,16 @@ async fn dispatch_request(
             return with_request_id(response, &req_id);
         }
     };
+
+    if !count_tokens && path != MESSAGES_PATH && !matches!(provider.name(), "anthropic" | "codex") {
+        monitor_failed(
+            state.monitor.as_ref(),
+            &req_id,
+            Some(StatusCode::NOT_FOUND),
+            "Unsupported messages subpath",
+        );
+        return with_request_id(fallback_handler(method, uri).await, &req_id);
+    }
 
     body.bypass_provider_model_override = auto_review_route.is_some() && provider.name() == "codex";
     apply_auto_review_effort(&mut body, count_tokens, crate::config::auto_review_effort);

@@ -28,7 +28,7 @@ use crate::anthropic::schema::MessagesRequest;
 use crate::logging::create_logger;
 use crate::provider::{CliHandlers, Provider, RequestContext};
 use crate::providers::translate_shared::wrap_reasoning;
-use crate::registry::ANTHROPIC_STYLE_ALIASES;
+use crate::registry::{ANTHROPIC_STYLE_ALIASES, CLAUDE_CODE_MODEL_IDS};
 
 /// Rewrite an outgoing Anthropic request body so it survives a mid-conversation switch
 /// away from the codex backend.
@@ -321,6 +321,7 @@ impl Provider for AnthropicProvider {
     fn supported_models(&self) -> Vec<String> {
         ANTHROPIC_STYLE_ALIASES
             .iter()
+            .chain(CLAUDE_CODE_MODEL_IDS)
             .map(|alias| (*alias).to_string())
             .collect()
     }
@@ -406,7 +407,10 @@ mod tests {
     fn provider_reports_name_and_models() {
         let provider = AnthropicProvider::new();
         assert_eq!(provider.name(), "anthropic");
-        assert!(provider.supported_models().iter().any(|m| m == "opus"));
+        let models = provider.supported_models();
+        for model in ["opus", "claude-opus-5-6", "claude-sonnet-5-6"] {
+            assert!(models.iter().any(|name| name == model));
+        }
     }
 
     fn parse(bytes: &[u8]) -> Value {

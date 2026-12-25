@@ -26,6 +26,14 @@ pub const ANTHROPIC_STYLE_ALIASES: &[&str] = &[
     "claude-fable-5",
 ];
 
+pub(crate) const CLAUDE_CODE_MODEL_IDS: &[&str] = &[
+    "claude-haiku-5-5",
+    "claude-sonnet-5-5",
+    "claude-sonnet-5-6",
+    "claude-opus-5-6",
+    "claude-fable-5-2",
+];
+
 pub const CURSOR_PREFIXES: &[&str] = &["cursor:", "cursor-plan:", "cursor-ask:"];
 
 const CURSOR_LEGACY_MODELS: &[&str] = &[
@@ -149,7 +157,11 @@ impl Registry {
             self.models.get(provider).cloned().unwrap_or_default()
         };
         if provider == self.alias_provider.as_str() {
-            for alias in ANTHROPIC_STYLE_ALIASES {
+            let model_ids = match self.alias_provider {
+                AliasProvider::Anthropic | AliasProvider::Codex => CLAUDE_CODE_MODEL_IDS,
+                AliasProvider::Kimi => &[],
+            };
+            for alias in ANTHROPIC_STYLE_ALIASES.iter().chain(model_ids) {
                 if !models.iter().any(|value| value == alias) {
                     models.push((*alias).to_string());
                 }
@@ -242,7 +254,7 @@ pub fn normalize_incoming_model(model: &str) -> String {
 }
 
 pub fn is_anthropic_alias(model: &str) -> bool {
-    ANTHROPIC_STYLE_ALIASES.contains(&model)
+    ANTHROPIC_STYLE_ALIASES.contains(&model) || CLAUDE_CODE_MODEL_IDS.contains(&model)
 }
 
 pub fn is_cursor_model(model: &str) -> bool {

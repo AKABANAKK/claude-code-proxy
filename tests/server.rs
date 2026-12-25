@@ -652,6 +652,66 @@ async fn claude_alias_to_codex_releases_raw_body_before_dispatch() {
 }
 
 #[tokio::test]
+async fn claude_code_subpaths_keep_the_selected_messages_provider() {
+    for path in ["/v1/messages/", "/v1/messages/test/inference"] {
+        for (provider, name) in [
+            (AliasProvider::Anthropic, "anthropic"),
+            (AliasProvider::Codex, "codex"),
+        ] {
+            assert_raw_request_lifetime(
+                path,
+                json!({
+                    "model": "claude-opus-5-6",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "output_config": {"effort": "medium"}
+                }),
+                "claude-opus-5-6",
+                provider,
+                FakeProvider {
+                    name,
+                    models: Vec::new(),
+                },
+                None,
+            )
+            .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn claude_code_subpaths_exclude_unrelated_endpoints_and_providers() {
+    for (path, provider) in [
+        ("/v1/messages/batches", AliasProvider::Anthropic),
+        ("/v1/messages/batches/id/cancel", AliasProvider::Anthropic),
+        ("/v1/messages/count_tokens/other", AliasProvider::Anthropic),
+        ("/v1/messages/../other", AliasProvider::Anthropic),
+        ("/v1/messages/%2e%2e/other", AliasProvider::Anthropic),
+        ("/v1/messages/test%2Fother", AliasProvider::Anthropic),
+        ("/v1/messages/test", AliasProvider::Kimi),
+    ] {
+        let providers = ["anthropic", "kimi"].map(|name| {
+            Arc::new(FakeProvider {
+                name,
+                models: Vec::new(),
+            }) as Arc<dyn Provider>
+        });
+        let response = app(Arc::new(Registry::from_providers(provider, providers)))
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(path)
+                    .body(body_string(
+                        r#"{"model":"claude-opus-5-6","messages":[{"role":"user","content":"test"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
+#[tokio::test]
 async fn non_codex_dispatch_preserves_raw_body_headers_and_query() {
     for (provider_name, alias_provider, model, normalized_model) in [
         (
@@ -2107,6 +2167,37 @@ async fn models_endpoint_includes_claude_prefixed_aliases_for_discovery() {
         .collect();
     assert!(ids.iter().any(|id| id.starts_with("claude-")));
     assert!(ids.contains(&"claude-opus-5"));
+}
+
+#[tokio::test]
+async fn claude_code_discovery_lists_each_model_with_its_configured_provider() {
+    for provider in [
+        AliasProvider::Anthropic,
+        AliasProvider::Codex,
+        AliasProvider::Kimi,
+    ] {
+        let app = app(Arc::new(Registry::new(provider)));
+        let (status, response) = get_models(app, "/v1/models?limit=1000").await;
+        assert_eq!(status, StatusCode::OK);
+        let data = response["data"].as_array().unwrap();
+        for model in [
+            "claude-haiku-5-5",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
+            "claude-opus-5-6",
+            "claude-fable-5-2",
+        ] {
+            let mut entries = data.iter().filter(|entry| entry["id"] == model);
+            if provider != AliasProvider::Kimi {
+                let entry = entries.next().expect(model);
+                assert_eq!(
+                    entry["display_name"],
+                    format!("{model} ({})", provider.as_str())
+                );
+            }
+            assert!(entries.next().is_none(), "{provider:?} {model}");
+        }
+    }
 }
 
 #[tokio::test]
